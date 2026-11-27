@@ -279,7 +279,8 @@ begin
 
             portStates(0).multitapMode <= ss_in(12);
 
-            multitap_valid <= (others => '0');
+            multitap_counter <= 0;
+            multitap_valid   <= (others => '0');
 
             joypad1_rumble <= (others => '0');
             joypad2_rumble <= (others => '0');
@@ -298,9 +299,10 @@ begin
             end case;
 
             if (selected = '0') then
-               isActive        <= '0';
-               controllerState <= IDLE;
-               command         <= COMMAND_NONE;
+               isActive         <= '0';
+               controllerState  <= IDLE;
+               command          <= COMMAND_NONE;
+               multitap_counter <= 0;
             elsif (joypad.PadPortDS = '1' and isMultitap = '0') then
                if (portStates(portNr).dsAnalogLock = '0') then
                
@@ -392,6 +394,8 @@ begin
                multitap_swapped <= '1';
                multitap_offCnt  <= 255;
                isActive         <= '0';
+               portStates(0).multitapMode <= '0';
+               multitap_valid   <= (others => '0');
             elsif (actionNext = '1' and transmitting = '1' and selected = '1' and joypad.PadPortEnable = '1') then
                if (multitap_offCnt > 0) then
                   multitap_offCnt <= multitap_offCnt - 1;
@@ -449,7 +453,7 @@ begin
 -- ##############################################################################
                            
                         when MULTITAP_READY =>
-                           if (multitap_valid(multitap_counter) = '1') then
+                           if (multitap_valid(multitap_counter) = '1' and joypad.PadPortEnable = '1') then
                               if (multitapAnalog = '1') then
                                   receiveBuffer   <= x"73";
                               else

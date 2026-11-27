@@ -165,7 +165,7 @@ class HandheldPsx extends Module with Core {
     val video = new VideoPullV0(framePeriod = FramePeriod, latency = PsxScanout.Latency)
     val audio = new AudioV1()
     val host = new HostV0()
-    val input = new InputExtendedV0(numSlots = 2, hasRumble = true)
+    val input = new InputExtendedV0(numSlots = 4, hasRumble = true)
     val sram = new SramV0()
     val sdram = new SdramV0(chips = 2, dataDirPerBit = true)
   })
@@ -233,8 +233,8 @@ class HandheldPsx extends Module with Core {
     val dualShock = Bool()
     /** Bit 5: the controllers are analog controllers. */
     val analog = Bool()
-    /** Bits 4-3: unused (they were fast boot and no dithering). */
-    val unused = UInt(2.W)
+    /** Bits 4-3: multitap on port 1 (0 off, 1 digital, 2 analog). */
+    val multitap = UInt(2.W)
     /** Bit 2: PAL video timing. */
     val pal = Bool()
     /** Bits 1-0: console region (0 US, 1 Japan, 2 Europe, 3 the disc's). */
@@ -404,8 +404,8 @@ class HandheldPsx extends Module with Core {
       }
       count
     }
-    statRowHits := RegNext(counter(memory.io.rowHit, statClear(2)), 0.U)
-    statRowConflicts := RegNext(counter(memory.io.rowConflict, statClear(3)), 0.U)
+    statRowHits := RegNext(counter(RegNext(memory.io.rowHit, false.B), statClear(2)), 0.U)
+    statRowConflicts := RegNext(counter(RegNext(memory.io.rowConflict, false.B), statClear(3)), 0.U)
   }
 
   //////////////////////////////////
@@ -723,20 +723,26 @@ class HandheldPsx extends Module with Core {
   //////////////////////////////////
   // The framework's input slots: port 1 is slot 0 (the handheld, or on the
   // dock its first gamepad), port 2 slot 1 (the dock's second gamepad),
-  // plugged in while it is connected. On the handheld, Select is a modifier
-  // for L2 / R2: Select + L is L2, Select + R is R2; Select alone is Select.
-  // A gamepad's trigger pulled more than half way is L2 / R2 too. A
-  // DualShock in digital mode takes the left stick as the D-pad as well (the
-  // core does that for a digital controller). On a DualShock, Select + Start
-  // is the Analog button: it toggles the controller's analog mode, and the
-  // game sees neither button until both are let go. With a shoulder button
-  // already held, the game gets Select + Start instead (a common soft reset).
+  // plugged in while it is connected. With multitap enabled (digital or
+  // analog), all four slots map to players 1-4 on port 1 (slots 2-4 present
+  // while connected). On the handheld, Select is a modifier for L2 / R2:
+  // Select + L is L2, Select + R is R2; Select alone is Select. A gamepad's
+  // trigger pulled more than half way is L2 / R2 too. A DualShock in digital
+  // mode takes the left stick as the D-pad as well (the core does that for a
+  // digital controller and for a digital multitap). On a DualShock (when
+  // multitap is off), Select + Start is the Analog button: it toggles the
+  // controller's analog mode, and the game sees neither button until both are
+  // let go. With a shoulder button already held, the game gets Select + Start
+  // instead (a common soft reset).
+  val multitapDigital = configReg.multitap === 1.U
+  val multitapAnalog = configReg.multitap === 2.U
+  val multitapOn = multitapDigital || multitapAnalog
   locally {
     import PsxCore.Button
     // Whether a controller's Select + Start is down as its Analog button, and
     // whether to hide Select and Start from the game.
     def analogButton(select: Bool, start: Bool, shoulders: Bool): (Bool, Bool) = {
-      val down = configReg.dualShock && select && start && !shoulders
+      val down = !multitapOn && configReg.dualShock && select && start && !shoulders
       val hiding = RegInit(false.B)
       when (down) {
         hiding := true.B
@@ -787,13 +793,13 @@ class HandheldPsx extends Module with Core {
       buttons(Button.R3) := b.r3
       buttons.asUInt
     }
-    val Seq(port1, port2) = io.input.slots
-    val Seq((port1Analog, port1Hide), (port2Analog, port2Hide)) = io.input.slots.map { slot =>
+    val Seq(port1, port2, port3, port4) = io.input.slots
+    val Seq((port1Analog, port1Hide), (port2Analog, port2Hide)) = Seq(port1, port2).map { slot =>
       val b = slot.buttons
       analogButton(b.select, b.start, b.l1 || b.r1 || b.l2 || b.r2)
     }
     core.io.ToggleDS := RegNext(Cat(press(port2Analog), press(port1Analog)), 0.U)
-    val stickAsDpad = core.io.padMode.asBools.map(analogMode => configReg.dualShock && !analogMode)
+    val stickAsDpad = core.io.padMode.asBools.map(analogMode => !multitapOn && configReg.dualShock && !analogMode)
     core.io.pad_buttons := RegNext(portButtons(port1, stickAsDpad(0), port1Hide), 0.U)
     core.io.pad_lx := RegNext(port1.analog.leftX.asUInt, 0.U)
     core.io.pad_ly := RegNext(port1.analog.leftY.asUInt, 0.U)
@@ -805,17 +811,36 @@ class HandheldPsx extends Module with Core {
     core.io.pad2_ly := RegNext(port2.analog.leftY.asUInt, 0.U)
     core.io.pad2_rx := RegNext(port2.analog.rightX.asUInt, 0.U)
     core.io.pad2_ry := RegNext(port2.analog.rightY.asUInt, 0.U)
+    core.io.PadPortEnable3 := RegNext(port3.active, false.B)
+    core.io.pad3_buttons := RegNext(portButtons(port3, false.B, false.B), 0.U)
+    core.io.pad3_lx := RegNext(port3.analog.leftX.asUInt, 0.U)
+    core.io.pad3_ly := RegNext(port3.analog.leftY.asUInt, 0.U)
+    core.io.pad3_rx := RegNext(port3.analog.rightX.asUInt, 0.U)
+    core.io.pad3_ry := RegNext(port3.analog.rightY.asUInt, 0.U)
+    core.io.PadPortEnable4 := RegNext(port4.active, false.B)
+    core.io.pad4_buttons := RegNext(portButtons(port4, false.B, false.B), 0.U)
+    core.io.pad4_lx := RegNext(port4.analog.leftX.asUInt, 0.U)
+    core.io.pad4_ly := RegNext(port4.analog.leftY.asUInt, 0.U)
+    core.io.pad4_rx := RegNext(port4.analog.rightX.asUInt, 0.U)
+    core.io.pad4_ry := RegNext(port4.analog.rightY.asUInt, 0.U)
   }
   core.io.PadPortAnalog := configReg.analog
   core.io.PadPortDS := configReg.dualShock
+  core.io.multitap := multitapOn
+  core.io.multitapDigital := multitapDigital
+  core.io.multitapAnalog := multitapAnalog
   locally {
-    val Seq(rumble1, rumble2) = io.input.rumble.get
-    val p1Rumble = RegNext(core.io.pad_rumble, 0.U)
-    val p2Rumble = RegNext(core.io.pad2_rumble, 0.U)
-    rumble1.strong := p1Rumble(15, 8)
-    rumble1.weak := p1Rumble(7, 0)
-    rumble2.strong := p2Rumble(15, 8)
-    rumble2.weak := p2Rumble(7, 0)
+    val Seq(rumble1, rumble2, rumble3, rumble4) = io.input.rumble.get
+    for ((out, raw) <- Seq(
+      (rumble1, core.io.pad_rumble),
+      (rumble2, core.io.pad2_rumble),
+      (rumble3, core.io.pad3_rumble),
+      (rumble4, core.io.pad4_rumble),
+    )) {
+      val reg = RegNext(raw, 0.U)
+      out.strong := reg(15, 8)
+      out.weak := reg(7, 0)
+    }
   }
 
   //////////////////////////////////

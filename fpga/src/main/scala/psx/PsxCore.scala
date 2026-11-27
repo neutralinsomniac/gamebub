@@ -144,12 +144,16 @@ class PsxCore extends ExtModule {
     val hDisplayRange = Output(UInt(24.W))
     val video_hResMode = Output(UInt(3.W))
 
-    // Controllers on ports 1 (pad_*) and 2 (pad2_*, if enabled), both of the
-    // same type (see [[PsxCore.Button]]; sticks two's complement); padMode:
-    // the DualShocks' analog mode (bit 0 port 1, bit 1 port 2), toggled by a
-    // one-cycle pulse on ToggleDS (their Analog buttons)
+    // Controllers on ports 1 (pad_*) and 2 (pad2_*, if enabled), or players
+    // 1..4 on a port 1 multitap when `multitap` is set (see [[PsxCore.Button]];
+    // sticks two's complement); padMode: the DualShocks' analog mode (bit 0
+    // port 1, bit 1 port 2), toggled by a one-cycle pulse on ToggleDS (their
+    // Analog buttons)
     val PadPortAnalog = Input(Bool())
     val PadPortDS = Input(Bool())
+    val multitap = Input(Bool())
+    val multitapDigital = Input(Bool())
+    val multitapAnalog = Input(Bool())
     val pad_buttons = Input(UInt(16.W))
     val pad_lx = Input(UInt(8.W))
     val pad_ly = Input(UInt(8.W))
@@ -163,6 +167,20 @@ class PsxCore extends ExtModule {
     val pad2_rx = Input(UInt(8.W))
     val pad2_ry = Input(UInt(8.W))
     val pad2_rumble = Output(UInt(16.W))
+    val PadPortEnable3 = Input(Bool())
+    val pad3_buttons = Input(UInt(16.W))
+    val pad3_lx = Input(UInt(8.W))
+    val pad3_ly = Input(UInt(8.W))
+    val pad3_rx = Input(UInt(8.W))
+    val pad3_ry = Input(UInt(8.W))
+    val pad3_rumble = Output(UInt(16.W))
+    val PadPortEnable4 = Input(Bool())
+    val pad4_buttons = Input(UInt(16.W))
+    val pad4_lx = Input(UInt(8.W))
+    val pad4_ly = Input(UInt(8.W))
+    val pad4_rx = Input(UInt(8.W))
+    val pad4_ry = Input(UInt(8.W))
+    val pad4_rumble = Output(UInt(16.W))
     val padMode = Output(UInt(2.W))
     val ToggleDS = Input(UInt(2.W))
 

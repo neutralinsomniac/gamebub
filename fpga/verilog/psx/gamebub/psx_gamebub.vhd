@@ -15,9 +15,9 @@
 -- * Memory: 2 MB main RAM; SPU RAM on the external port (spuram_*, which the
 --   glue puts in the SRAM). No turbo modes (the turbo data cache is not
 --   synthesized).
--- * Input: a controller on port 1 and, when the glue enables it, one on port
---   2, both of the type the glue chooses (digital, analog or DualShock); no
---   multitap, mouse, light guns, wheels or SNAC.
+-- * Input: controllers on ports 1 and 2 (digital, analog or DualShock) or a
+--   4-player multitap on port 1 (digital or analog); no mouse, light guns,
+--   wheels or SNAC.
 -- * Save states: no rewind, and no header count (increaseSSHeaderCount
 --   off): the MiSTer's HPS watches that count to find new states, and the
 --   core stays paused for about a second after each save while it copies
@@ -156,11 +156,15 @@ entity psx_gamebub is
       video_hResMode        : out std_logic_vector(2 downto 0);
 
       -- controllers on ports 1 (pad_*) and 2 (pad2_*, when PadPortEnable2),
+      -- or players 1..4 on a port 1 multitap when multitap = '1'.
       -- buttons active high: 0 cross, 1 circle, 2 square, 3 triangle, 4 L1,
       -- 5 R1, 6 L2, 7 R2, 8 select, 9 start, 10 up, 11 down, 12 left,
       -- 13 right, 14 L3, 15 R3; sticks two's complement, 0 centered
       PadPortAnalog         : in  std_logic;
       PadPortDS             : in  std_logic;
+      multitap              : in  std_logic;
+      multitapDigital       : in  std_logic;
+      multitapAnalog        : in  std_logic;
       pad_buttons           : in  std_logic_vector(15 downto 0);
       pad_lx                : in  std_logic_vector(7 downto 0);
       pad_ly                : in  std_logic_vector(7 downto 0);
@@ -174,6 +178,20 @@ entity psx_gamebub is
       pad2_rx               : in  std_logic_vector(7 downto 0);
       pad2_ry               : in  std_logic_vector(7 downto 0);
       pad2_rumble           : out std_logic_vector(15 downto 0);
+      PadPortEnable3        : in  std_logic;
+      pad3_buttons          : in  std_logic_vector(15 downto 0);
+      pad3_lx               : in  std_logic_vector(7 downto 0);
+      pad3_ly               : in  std_logic_vector(7 downto 0);
+      pad3_rx               : in  std_logic_vector(7 downto 0);
+      pad3_ry               : in  std_logic_vector(7 downto 0);
+      pad3_rumble           : out std_logic_vector(15 downto 0);
+      PadPortEnable4        : in  std_logic;
+      pad4_buttons          : in  std_logic_vector(15 downto 0);
+      pad4_lx               : in  std_logic_vector(7 downto 0);
+      pad4_ly               : in  std_logic_vector(7 downto 0);
+      pad4_rx               : in  std_logic_vector(7 downto 0);
+      pad4_ry               : in  std_logic_vector(7 downto 0);
+      pad4_rumble           : out std_logic_vector(15 downto 0);
       -- the DualShocks' analog mode (bit 0 port 1, bit 1 port 2); a pulse on
       -- ToggleDS toggles it, as the Analog button does
       padMode               : out std_logic_vector(1 downto 0);
@@ -204,11 +222,15 @@ end entity;
 
 architecture arch of psx_gamebub is
 
-   -- The core takes each button for players 4..1; players 1 and 2 are used.
-   function players(b1, b2 : std_logic) return std_logic_vector is
+   -- The core takes each button for players 4..1.
+   function players(b1, b2, b3, b4 : std_logic) return std_logic_vector is
    begin
-      return "00" & b2 & b1;
+      return b4 & b3 & b2 & b1;
    end function;
+
+   signal padDigital       : std_logic;
+   signal padAnalog        : std_logic;
+   signal padDS            : std_logic;
 
    signal DisplayWidth_u   : unsigned(10 downto 0);
    signal DisplayHeight_u  : unsigned( 9 downto 0);
@@ -216,6 +238,10 @@ architecture arch of psx_gamebub is
    signal DisplayOffsetY_u : unsigned( 8 downto 0);
 
 begin
+
+   padDigital     <= multitapDigital when multitap = '1' else not (PadPortAnalog or PadPortDS);
+   padAnalog      <= '0'             when multitap = '1' else PadPortAnalog;
+   padDS          <= '0'             when multitap = '1' else PadPortDS;
 
    DisplayWidth   <= std_logic_vector(DisplayWidth_u);
    DisplayHeight  <= std_logic_vector(DisplayHeight_u);
@@ -391,43 +417,45 @@ begin
       -- Keys - all active high
       DSAltSwitchMode       => '0',
       PadPortEnable1        => '1',
-      PadPortDigital1       => not (PadPortAnalog or PadPortDS),
-      PadPortAnalog1        => PadPortAnalog,
+      PadPortDigital1       => padDigital,
+      PadPortAnalog1        => padAnalog,
       PadPortMouse1         => '0',
       PadPortGunCon1        => '0',
       PadPortneGcon1        => '0',
       PadPortWheel1         => '0',
-      PadPortDS1            => PadPortDS,
+      PadPortDS1            => padDS,
       PadPortJustif1        => '0',
       PadPortStick1         => '0',
       PadPortPopn1          => '0',
       PadPortEnable2        => PadPortEnable2,
-      PadPortDigital2       => not (PadPortAnalog or PadPortDS),
-      PadPortAnalog2        => PadPortAnalog,
+      PadPortDigital2       => padDigital,
+      PadPortAnalog2        => padAnalog,
       PadPortMouse2         => '0',
       PadPortGunCon2        => '0',
       PadPortneGcon2        => '0',
       PadPortWheel2         => '0',
-      PadPortDS2            => PadPortDS,
+      PadPortDS2            => padDS,
       PadPortJustif2        => '0',
       PadPortStick2         => '0',
       PadPortPopn2          => '0',
-      KeyTriangle           => players(pad_buttons(3), pad2_buttons(3)),
-      KeyCircle             => players(pad_buttons(1), pad2_buttons(1)),
-      KeyCross              => players(pad_buttons(0), pad2_buttons(0)),
-      KeySquare             => players(pad_buttons(2), pad2_buttons(2)),
-      KeySelect             => players(pad_buttons(8), pad2_buttons(8)),
-      KeyStart              => players(pad_buttons(9), pad2_buttons(9)),
-      KeyRight              => players(pad_buttons(13), pad2_buttons(13)),
-      KeyLeft               => players(pad_buttons(12), pad2_buttons(12)),
-      KeyUp                 => players(pad_buttons(10), pad2_buttons(10)),
-      KeyDown               => players(pad_buttons(11), pad2_buttons(11)),
-      KeyR1                 => players(pad_buttons(5), pad2_buttons(5)),
-      KeyR2                 => players(pad_buttons(7), pad2_buttons(7)),
-      KeyR3                 => players(pad_buttons(15), pad2_buttons(15)),
-      KeyL1                 => players(pad_buttons(4), pad2_buttons(4)),
-      KeyL2                 => players(pad_buttons(6), pad2_buttons(6)),
-      KeyL3                 => players(pad_buttons(14), pad2_buttons(14)),
+      PadPortEnable3        => PadPortEnable3,
+      PadPortEnable4        => PadPortEnable4,
+      KeyTriangle           => players(pad_buttons(3),  pad2_buttons(3),  pad3_buttons(3),  pad4_buttons(3)),
+      KeyCircle             => players(pad_buttons(1),  pad2_buttons(1),  pad3_buttons(1),  pad4_buttons(1)),
+      KeyCross              => players(pad_buttons(0),  pad2_buttons(0),  pad3_buttons(0),  pad4_buttons(0)),
+      KeySquare             => players(pad_buttons(2),  pad2_buttons(2),  pad3_buttons(2),  pad4_buttons(2)),
+      KeySelect             => players(pad_buttons(8),  pad2_buttons(8),  pad3_buttons(8),  pad4_buttons(8)),
+      KeyStart              => players(pad_buttons(9),  pad2_buttons(9),  pad3_buttons(9),  pad4_buttons(9)),
+      KeyRight              => players(pad_buttons(13), pad2_buttons(13), pad3_buttons(13), pad4_buttons(13)),
+      KeyLeft               => players(pad_buttons(12), pad2_buttons(12), pad3_buttons(12), pad4_buttons(12)),
+      KeyUp                 => players(pad_buttons(10), pad2_buttons(10), pad3_buttons(10), pad4_buttons(10)),
+      KeyDown               => players(pad_buttons(11), pad2_buttons(11), pad3_buttons(11), pad4_buttons(11)),
+      KeyR1                 => players(pad_buttons(5),  pad2_buttons(5),  pad3_buttons(5),  pad4_buttons(5)),
+      KeyR2                 => players(pad_buttons(7),  pad2_buttons(7),  pad3_buttons(7),  pad4_buttons(7)),
+      KeyR3                 => players(pad_buttons(15), pad2_buttons(15), pad3_buttons(15), pad4_buttons(15)),
+      KeyL1                 => players(pad_buttons(4),  pad2_buttons(4),  pad3_buttons(4),  pad4_buttons(4)),
+      KeyL2                 => players(pad_buttons(6),  pad2_buttons(6),  pad3_buttons(6),  pad4_buttons(6)),
+      KeyL3                 => players(pad_buttons(14), pad2_buttons(14), pad3_buttons(14), pad4_buttons(14)),
       ToggleDS              => "00" & ToggleDS,
       Analog1XP1            => signed(pad_lx),
       Analog1YP1            => signed(pad_ly),
@@ -437,17 +465,17 @@ begin
       Analog1YP2            => signed(pad2_ly),
       Analog2XP2            => signed(pad2_rx),
       Analog2YP2            => signed(pad2_ry),
-      Analog1XP3            => (others => '0'),
-      Analog1YP3            => (others => '0'),
-      Analog2XP3            => (others => '0'),
-      Analog2YP3            => (others => '0'),
-      Analog1XP4            => (others => '0'),
-      Analog1YP4            => (others => '0'),
-      Analog2XP4            => (others => '0'),
-      Analog2YP4            => (others => '0'),
-      multitap              => '0',
-      multitapDigital       => '0',
-      multitapAnalog        => '0',
+      Analog1XP3            => signed(pad3_lx),
+      Analog1YP3            => signed(pad3_ly),
+      Analog2XP3            => signed(pad3_rx),
+      Analog2YP3            => signed(pad3_ry),
+      Analog1XP4            => signed(pad4_lx),
+      Analog1YP4            => signed(pad4_ly),
+      Analog2XP4            => signed(pad4_rx),
+      Analog2YP4            => signed(pad4_ry),
+      multitap              => multitap,
+      multitapDigital       => multitapDigital,
+      multitapAnalog        => multitapAnalog,
       -- mouse
       MouseEvent            => '0',
       MouseLeft             => '0',
@@ -456,8 +484,8 @@ begin
       MouseY                => (others => '0'),
       RumbleDataP1          => pad_rumble,
       RumbleDataP2          => pad2_rumble,
-      RumbleDataP3          => open,
-      RumbleDataP4          => open,
+      RumbleDataP3          => pad3_rumble,
+      RumbleDataP4          => pad4_rumble,
       padMode               => padMode,
       -- snac
       snacPort1             => '0',
