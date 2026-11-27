@@ -197,6 +197,9 @@ entity psx_mister is
       PadPortJustif2        : in  std_logic;
       PadPortStick2         : in  std_logic;
       PadPortPopn2          : in  std_logic;
+      -- Game Bub: per-slot enable for players 3 and 4 on the multitap
+      PadPortEnable3        : in  std_logic := '1';
+      PadPortEnable4        : in  std_logic := '1';
       KeyTriangle           : in  std_logic_vector(3 downto 0);
       KeyCircle             : in  std_logic_vector(3 downto 0);
       KeyCross              : in  std_logic_vector(3 downto 0);
@@ -555,7 +558,7 @@ begin
       joypad2.Analog2Y      => Analog2YP2,
       joypad2_rumble        => RumbleDataP2,
 
-      joypad3.PadPortEnable => '1',
+      joypad3.PadPortEnable => PadPortEnable3,
       joypad3.PadPortDigital=> '1',
       joypad3.PadPortAnalog => '0',
       joypad3.PadPortMouse  => '0',
@@ -590,7 +593,7 @@ begin
       joypad3.Analog2Y      => Analog2YP3,
       joypad3_rumble        => RumbleDataP3,
 
-      joypad4.PadPortEnable => '1',
+      joypad4.PadPortEnable => PadPortEnable4,
       joypad4.PadPortDigital=> '1',
       joypad4.PadPortAnalog => '0',
       joypad4.PadPortMouse  => '0',

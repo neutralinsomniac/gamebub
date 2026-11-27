@@ -17,7 +17,7 @@ Port of the MiSTer PlayStation core ([MiSTer-devel/PSX_MiSTer](https://github.co
 * Digital, Analog, and DualShock controller modes, with handheld rumble
 * CRT filter (scanlines, aperture-grille/shadow mask, soft horizontal blur)
 * TV output via the Game Bub Dock (720x480 at 4:3, with the configured CRT filter)
-* Full dock gamepad support (dual analog sticks, L2/R2, L3/R3), with a second gamepad mapped to player 2
+* Full dock gamepad support (dual analog sticks, L2/R2, L3/R3), with up to 4 players via Multitap (Digital or Analog) on port 1
 
 ## Limitations
 
@@ -39,6 +39,7 @@ Port of the MiSTer PlayStation core ([MiSTer-devel/PSX_MiSTer](https://github.co
 * Face buttons match the PlayStation layout: Cross = B, Circle = A, Square = Y, Triangle = X.
 * L/R map to L1/R1; Select + L and Select + R map to L2/R2.
 * Dock gamepads use the same physical button positions as the handheld, with analog triggers mapped to L2/R2. When docked, gamepad 1 controls port 1 (replacing the handheld buttons) and gamepad 2 controls port 2.
+* Set **Multitap** to **Digital** or **Analog** to attach a 4-player multitap on port 1 for up to 4 dock gamepads (players 1–4; disconnected slots appear unplugged). In **Digital** multitap mode, each gamepad's left stick also acts as the D-pad. Turn **Multitap** back to **Off** for 2-player games that expect player 2 on port 2 or for DualShock rumble / mode switching.
 * Analog sticks require the Controller setting to be set to **Analog** or **DualShock**. In **Digital** mode, the left stick acts as the D-pad.
 * A **DualShock** controller starts in digital mode (left stick mapped to the D-pad) until the game enables analog mode or you toggle it manually.
 * Press **Select + Start** (on the handheld or a dock gamepad) to toggle between digital and analog mode, acting as the DualShock Analog button unless the game has locked the mode. On dock gamepads, **L3 + R3 + Up** also enables analog mode and **L3 + R3 + Down** switches back. When Select + Start triggers the toggle, neither button is sent to the game; hold any shoulder button (L1, R1, L2, or R2) first to pass Select + Start through to the game (for soft resets).

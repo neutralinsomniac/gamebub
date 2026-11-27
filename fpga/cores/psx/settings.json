@@ -217,6 +217,28 @@
           "value": "0x40"
         }
       ]
+    },
+    {
+      "id": 13,
+      "label": "Multitap",
+      "address": "0x0",
+      "mask": "0xFFFFFFE7",
+      "default": 0,
+      "type": "list",
+      "items": [
+        {
+          "label": "Off",
+          "value": 0
+        },
+        {
+          "label": "Digital",
+          "value": "0x08"
+        },
+        {
+          "label": "Analog",
+          "value": "0x10"
+        }
+      ]
     }
   ]
 }
