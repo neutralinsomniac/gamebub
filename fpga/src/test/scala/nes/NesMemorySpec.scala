@@ -219,6 +219,18 @@ class NesMemorySpec extends AnyFreeSpec {
         step1x()
         v
       }
+      def ch0Write(addr: Int, data: Int): Unit = {
+        dut.io.ch0Addr.poke(addr.U)
+        dut.io.ch0Din.poke(data.U)
+        dut.io.ch0Wr.poke(true.B)
+        step1x()
+        var t = 0
+        while (dut.io.ch0Busy.peek().litToBoolean && t < 50) { step1x(); t += 1 }
+        assert(!dut.io.ch0Busy.peek().litToBoolean)
+        dut.io.ch0Wr.poke(false.B)
+        step1x()
+        shadow(addr) = data & 0xFF
+      }
       def ch1Write(addr: Int, data: Int): Unit = {
         dut.io.ch1Addr.poke(addr.U)
         dut.io.ch1Din.poke(data.U)
@@ -300,18 +312,129 @@ class NesMemorySpec extends AnyFreeSpec {
       assert(dut.io.ch0Dout.peek().litValue == 0x5A)
       assert(dut.io.ch1Dout.peek().litValue == 0xA5)
 
-      // 6. Random byte traffic across ch0/ch1
+      // 6. Local BRAM: 2 KiB CPU-RAM (0x380000) and 2 KiB PPU-VRAM (0x3A0000)
+      // Verify 32-bit host <-> 8-bit ch0/ch1 coherence and byte-write masking.
+      hostWrite(0x380000, 0x11223344L)
+      hostWrite(0x3A0000, 0x55667788L)
+      assert(ch1Read(0x380000) == 0x44)
+      assert(ch1Read(0x380003) == 0x11)
+      assert(ch0Read(0x3A0000) == 0x88)
+      assert(ch0Read(0x3A0003) == 0x55)
+      ch1Write(0x380001, 0xAA)
+      ch0Write(0x3A0002, 0xBB)
+      assert(hostRead(0x380000) == 0x1122AA44L)
+      assert(hostRead(0x3A0000) == 0x55BB7788L)
+
+      // 7. Random byte traffic across ch0/ch1 (SDRAM CARTRAM + local BRAM)
       val rng = new Random(42)
       for (_ <- 0 until 200) {
-        val addr = 0x3C0000 + rng.nextInt(64)
+        val base = rng.nextInt(3) match {
+          case 0 => 0x3C0000
+          case 1 => 0x380000
+          case _ => 0x3A0000
+        }
+        val addr = base + rng.nextInt(64)
         if (rng.nextBoolean()) {
           val d = rng.nextInt(256)
-          ch1Write(addr, d)
+          if (base == 0x3A0000) ch0Write(addr, d) else ch1Write(addr, d)
         } else if (shadow.contains(addr)) {
           val got = if (rng.nextBoolean()) ch0Read(addr) else ch1Read(addr)
           assert(got == shadow(addr), f"mismatch at 0x$addr%x: got 0x$got%x, expected 0x${shadow(addr)}%x")
         }
       }
+
+      // 8. Realistic active-scanline PPU + CPU traffic: verify near-zero stalls
+      // even when CHR pattern fetches force SDRAM row conflicts.
+      hostWrite(0x000000, 0x04030201L)
+      hostWrite(0x000004, 0x08070605L)
+      hostWrite(0x200000, 0x14131211L) // Bank 2, row A
+      hostWrite(0x200008, 0x18171615L) // Bank 2, row A (+8 = MSB plane)
+      hostWrite(0x200800, 0x24232221L) // Bank 2, row B (conflicts with row A!)
+      hostWrite(0x200808, 0x28272625L) // Bank 2, row B (+8 = MSB plane)
+      hostWrite(0x380010, 0x34333231L) // CPU zero-page RAM (BRAM)
+      hostWrite(0x3A0000, 0x44434241L) // PPU nametable (BRAM)
+      hostWrite(0x3A03C0, 0x54535251L) // PPU attribute table (BRAM)
+
+      var totalCycles = 0
+      var stallCycles = 0
+      var ppuPhase = 0 // 0..7 clk1x cycles per PPU fetch (rd high during 0..3, sampled at edge 4)
+      var ppuFetch = 0 // 0=NT, 1=AT, 2=CHR_LSB, 3=CHR_MSB
+      var tileFlip = false
+      var cpuPhase = 0 // 0..11 clk1x cycles per CPU cycle (rd high during 5..9, sampled at edge 10)
+      var cpuStep = 0
+      var ppuActive = false
+      var cpuActive = false
+      var ppuExpected = 0
+      var cpuExpected = 0
+
+      for (_ <- 0 until 2400) {
+        // Drive PPU / CPU request lines for the current clk1x cycle
+        if (ppuPhase == 0 && !ppuActive) {
+          val addr = ppuFetch match {
+            case 0 => 0x3A0000
+            case 1 => 0x3A03C0
+            case 2 => if (tileFlip) 0x200800 else 0x200000
+            case _ => if (tileFlip) 0x200808 else 0x200008
+          }
+          ppuExpected = shadow(addr)
+          dut.io.ch0Addr.poke(addr.U)
+          dut.io.ch0Rd.poke(true.B)
+          ppuActive = true
+          if (ppuFetch == 3) tileFlip = !tileFlip
+          ppuFetch = (ppuFetch + 1) % 4
+        } else if (ppuPhase == 4) {
+          dut.io.ch0Rd.poke(false.B)
+        }
+
+        if (cpuPhase == 5 && !cpuActive) {
+          val addr = (cpuStep % 5) match {
+            case 0 => 0x000000
+            case 1 => 0x000001
+            case 2 => 0x380010 // zero-page BRAM read in middle of PRG fetch stream
+            case 3 => 0x000002
+            case _ => 0x000004
+          }
+          cpuExpected = shadow(addr)
+          dut.io.ch1Addr.poke(addr.U)
+          dut.io.ch1Rd.poke(true.B)
+          cpuActive = true
+          cpuStep += 1
+        } else if (cpuPhase == 10) {
+          dut.io.ch1Rd.poke(false.B)
+        }
+
+        // Advance one clk1x cycle (4 clk4x cycles), then check BUFGCE stall at the rising edge
+        step1x()
+        totalCycles += 1
+
+        val ppuCe = ppuPhase == 3 || ppuPhase == 7
+        val cartCe = cpuPhase == 9
+        val cpuCe = cpuPhase == 11
+        val stall = (dut.io.ch0Busy.peek().litToBoolean && ppuCe) ||
+          (dut.io.ch1Busy.peek().litToBoolean && (cartCe || cpuCe))
+
+        if (stall) {
+          stallCycles += 1
+        } else {
+          if (ppuPhase == 3 && ppuActive) {
+            val got = dut.io.ch0Dout.peek().litValue.toInt
+            assert(got == ppuExpected, f"PPU read mismatch at cycle $totalCycles: got 0x$got%x, expected 0x$ppuExpected%x")
+            ppuActive = false
+          }
+          if (cpuPhase == 9 && cpuActive) {
+            val got = dut.io.ch1Dout.peek().litValue.toInt
+            assert(got == cpuExpected, f"CPU read mismatch at cycle $totalCycles: got 0x$got%x, expected 0x$cpuExpected%x")
+            cpuActive = false
+          }
+          ppuPhase = (ppuPhase + 1) % 8
+          cpuPhase = (cpuPhase + 1) % 12
+        }
+      }
+      dut.io.ch0Rd.poke(false.B)
+      dut.io.ch1Rd.poke(false.B)
+      step1x()
+      val stallPct = 100.0 * stallCycles / totalCycles
+      assert(stallPct < 1.0, f"Unexpectedly high NES stall rate: $stallCycles/$totalCycles ($stallPct%.2f%%)")
       assert(model.errors.isEmpty, model.errors.mkString("\n"))
     }
   }
