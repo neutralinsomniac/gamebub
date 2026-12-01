@@ -16,10 +16,32 @@ object NesMemory {
   }
   val SourceBits = 3
 
-  /** 1 KiB rows (512 16-bit columns), bank bits right above the row so PRG/CHR spread across banks. */
-  def bank(address: UInt): UInt = address(11, 10)
-  def row(address: UInt): UInt = address(24, 12)
+  /**
+   * 1 KiB rows (512 16-bit columns).
+   * Bank bit 1 = address(21) ^ address(20) puts PRG-ROM (0x000000..0x0FFFFF) and
+   * CARTRAM/save RAM (0x3C0000..0x3FFFFF) in banks 0-1 and CHR-ROM/RAM
+   * (0x200000..0x2FFFFF) in banks 2-3 so CPU fetches and PPU pattern fetches
+   * never evict each other's open SDRAM rows. Bank bit 0 = address(10)
+   * interleaves consecutive 1 KiB pages across each pair of banks.
+   */
+  def bank(address: UInt): UInt = Cat(address(21) ^ address(20), address(10))
+  def row(address: UInt): UInt = Cat(address(24, 22), address(20, 11))
   def column(address: UInt): UInt = Cat(address(9, 2), 0.U(1.W))
+
+  /** Inverse of bank/row/column -> 23-bit word address = byteAddress(24, 2). */
+  def wordAddrFromTxn(txn: SdramEngine.Transaction): UInt = Cat(
+    txn.row(12, 10),         // address(24, 22)
+    txn.bank(1) ^ txn.row(9), // address(21)
+    txn.row(9, 0),           // address(20, 11)
+    txn.bank(0),             // address(10)
+    txn.column(8, 1),        // address(9, 2)
+  )
+
+  /** 2 KiB NES internal CPU RAM (0x380000..0x3807FF), backed by FPGA BRAM. */
+  def isCpuRam(address: UInt): Bool = address(24, 11) === (0x380000 >> 11).U(14.W)
+  /** 2 KiB NES internal PPU nametable VRAM (0x3A0000..0x3A07FF), backed by FPGA BRAM. */
+  def isPpuVram(address: UInt): Bool = address(24, 11) === (0x3A0000 >> 11).U(14.W)
+  def isLocalRam(address: UInt): Bool = isCpuRam(address) || isPpuVram(address)
 
   /** Single 8-bit channel matching MiSTer NES sdram.sv semantics (edge-triggered rd/wr). */
   class ByteChannel extends Bundle {
@@ -146,19 +168,74 @@ class NesMemory(config: SdramEngine.Config) extends Module {
   val read = engine.io.read
   def readFor(source: Int): Bool = read.valid && read.bits.source === source.U
 
+  //////////////////////////////////
+  // Local BRAM for 2 KiB CPU-RAM (0x380000) & 2 KiB PPU-VRAM (0x3A0000)
+  //////////////////////////////////
+  // Backing the NES's two tiny internal RAMs in separate RAMB18s removes 100%
+  // of CPU zero-page/stack/work-RAM traffic and 50% of PPU active-scanline
+  // traffic (nametables + attributes) from SDRAM, eliminating bank thrashing
+  // and keeping ch1's 4-byte PRG-ROM cache hot across RAM accesses.
+  class BramOffer extends Bundle {
+    val valid = Bool()
+    val word = UInt(9.W)
+    val write = Bool()
+    val data = UInt(32.W)
+    val mask = UInt(4.W)
+  }
+  val bramPriority = Seq(Source.Host, Source.Ch0, Source.Ch1, Source.Ch2, Source.Streamer)
+  val bramOffers = Wire(Vec(2, Vec(6, new BramOffer)))
+  for (r <- 0 until 2; s <- 0 until 6) {
+    bramOffers(r)(s).valid := false.B
+    bramOffers(r)(s).word := 0.U
+    bramOffers(r)(s).write := false.B
+    bramOffers(r)(s).data := 0.U
+    bramOffers(r)(s).mask := 0.U
+  }
+
+  val bramAnyValid = Wire(Vec(2, Bool()))
+  val bramChosen = Wire(Vec(2, UInt(SourceBits.W)))
+  val bramRdValid = Wire(Vec(2, Bool()))
+  val bramRdSrc = Wire(Vec(2, UInt(SourceBits.W)))
+  val bramRdData = Wire(Vec(2, UInt(32.W)))
+
+  for (r <- 0 until 2) {
+    val mem = SyncReadMem(512, Vec(4, UInt(8.W)))
+    val anyV = bramOffers(r).map(_.valid).reduce(_ || _)
+    val chSrc = PriorityMux(bramPriority.map(s => (bramOffers(r)(s).valid, s.U(SourceBits.W))) :+ (true.B, 0.U(SourceBits.W)))
+    val sel = bramOffers(r)(chSrc)
+    val doWr = anyV && sel.write
+    val doRd = anyV && !sel.write
+    when (doWr) {
+      mem.write(sel.word, sel.data.asTypeOf(Vec(4, UInt(8.W))), sel.mask.asBools)
+    }
+    bramAnyValid(r) := anyV
+    bramChosen(r) := chSrc
+    bramRdValid(r) := RegNext(doRd, false.B)
+    bramRdSrc(r) := RegNext(chSrc, 0.U(SourceBits.W))
+    bramRdData(r) := mem.read(sel.word, doRd).asUInt
+  }
+
+  def bramAccepted(source: Int): Bool =
+    (bramAnyValid(0) && bramChosen(0) === source.U) ||
+    (bramAnyValid(1) && bramChosen(1) === source.U)
+  def anyAccepted(source: Int): Bool = accepted(source) || bramAccepted(source)
+  def bramReadFor(source: Int): Bool =
+    (bramRdValid(0) && bramRdSrc(0) === source.U) ||
+    (bramRdValid(1) && bramRdSrc(1) === source.U)
+  def bramReadDataFor(source: Int): UInt =
+    Mux(bramRdValid(0) && bramRdSrc(0) === source.U, bramRdData(0), bramRdData(1))
+  def anyReadFor(source: Int): Bool = readFor(source) || bramReadFor(source)
+  def anyReadData(source: Int): UInt = Mux(bramReadFor(source), bramReadDataFor(source), read.bits.data)
+
   // Global write snoop for cache coherence across all channels: whenever any
-  // write is accepted by the engine (or cacheInvalidate is high), invalidate
+  // SDRAM write is accepted by the engine (or cacheInvalidate is high), invalidate
   // any channel's 32-bit last-word cache matching that word address.
   val snoopInvalidateAll = RegInit(true.B)
   when (first) {
     snoopInvalidateAll := io.cacheInvalidate
   }
   val snoopWriteValid = engine.io.request.ready && engine.io.request.valid && engine.io.request.bits.write
-  val snoopWriteWord = Cat(
-    engine.io.request.bits.row,
-    engine.io.request.bits.bank,
-    engine.io.request.bits.column(8, 1),
-  ) // 23-bit 32-bit word address = byteAddr(24, 2)
+  val snoopWriteWord = wordAddrFromTxn(engine.io.request.bits)
 
   //////////////////////////////////
   // Helper: 32-bit clk1x MemoryInterface (Host & Streamer)
@@ -189,21 +266,34 @@ class NesMemory(config: SdramEngine.Config) extends Module {
       reqMask := port.writeStrobe
     }
 
+    val reqValid = active && !acceptedReg
+    val reqCpuRam = isCpuRam(reqAddr)
+    val reqPpuVram = isPpuVram(reqAddr)
+    val reqLocal = reqCpuRam || reqPpuVram
+
     val o = offers(source)
-    o.valid := active && !acceptedReg
+    o.valid := reqValid && !reqLocal
     o.txn := txnFor(reqAddr, 0.U, reqWrite, source)
     writeData(source) := reqData
     writeMask(source) := reqMask
 
-    when (accepted(source)) {
+    for ((r, hit) <- Seq((0, reqCpuRam), (1, reqPpuVram))) {
+      bramOffers(r)(source).valid := reqValid && hit
+      bramOffers(r)(source).word := reqAddr(10, 2)
+      bramOffers(r)(source).write := reqWrite
+      bramOffers(r)(source).data := reqData
+      bramOffers(r)(source).mask := reqMask
+    }
+
+    when (anyAccepted(source)) {
       acceptedReg := true.B
       when (reqWrite) {
         active := false.B
         doneFlag := true.B
       }
     }
-    when (readFor(source)) {
-      respData := read.bits.data
+    when (anyReadFor(source)) {
+      respData := anyReadData(source)
       active := false.B
       doneFlag := true.B
     }
@@ -219,6 +309,7 @@ class NesMemory(config: SdramEngine.Config) extends Module {
     ch: ByteChannel,
     source: Int,
     ssRestore: Option[UInt] = None,
+    useDout1x: Boolean = true,
   ): (UInt, Bool) = {
     val oldRd = RegInit(false.B)
     val oldWr = RegInit(false.B)
@@ -232,15 +323,14 @@ class NesMemory(config: SdramEngine.Config) extends Module {
     val cacheWord = Reg(UInt(23.W))
     val cacheData = Reg(UInt(32.W))
     val dout = RegInit(0.U(8.W))
-    // 2-bit generation counter tracking clk4x updates to `dout` until clk1x
-    // latches them into `dout1x` (acknowledged on clk4x via `first`).
-    val doutGen = RegInit(0.U(2.W))
-    val dout1x = withClockAndReset(io.clk1x, io.reset1x) { RegNext(dout, 0.U(8.W)) }
-    val doutGen1x = withClockAndReset(io.clk1x, io.reset1x) { RegNext(doutGen, 0.U(2.W)) }
-    val doutGenAck = RegInit(0.U(2.W))
-    when (first) {
-      doutGenAck := doutGen1x
-    }
+    // When `useDout1x` is set (ch1 CPU -> T65 deep combinational path, ch2),
+    // register `dout` into the `clk1x` domain and track updates directly via
+    // `doutGen =/= doutGen1x` (no extra clk4x ack round-trip). On `ch0` (PPU,
+    // tight 4-clk1x window, shallow PPU input logic), drive `dout` directly
+    // from the synchronous `clk4x` register so even SDRAM row conflicts finish
+    // 3 clk4x cycles before `ppu_ce` with zero stalls.
+    val doutGenOpt = if (useDout1x) Some(RegInit(0.U(2.W))) else None
+    def bumpDoutGen(): Unit = doutGenOpt.foreach(g => g := g + 1.U)
 
     when (snoopInvalidateAll) {
       cacheValid := false.B
@@ -261,12 +351,14 @@ class NesMemory(config: SdramEngine.Config) extends Module {
     val isWr = wrRise
     val wordAddr = ch.addr(24, 2)
     val byteIdx = ch.addr(1, 0)
-    val cacheHit = !isWr && cacheValid && cacheWord === wordAddr && !(snoopWriteValid && snoopWriteWord === wordAddr) && !snoopInvalidateAll
+    val localStart = isLocalRam(ch.addr)
+    val cacheHit = !isWr && !localStart && cacheValid && cacheWord === wordAddr &&
+      !(snoopWriteValid && snoopWriteWord === wordAddr) && !snoopInvalidateAll
 
     when (start) {
       when (cacheHit) {
         dout := cacheData.asTypeOf(Vec(4, UInt(8.W)))(byteIdx)
-        doutGen := doutGen + 1.U
+        bumpDoutGen()
       } .otherwise {
         pending := true.B
         reqAddr := ch.addr
@@ -275,20 +367,34 @@ class NesMemory(config: SdramEngine.Config) extends Module {
         when (isWr) {
           // Match sdram.sv: a write also updates dout to the written byte.
           dout := ch.din
-          doutGen := doutGen + 1.U
+          bumpDoutGen()
         }
       }
     }
 
+    val reqCpuRam = isCpuRam(reqAddr)
+    val reqPpuVram = isPpuVram(reqAddr)
+    val reqLocal = reqCpuRam || reqPpuVram
+    val byteWordData = Fill(4, reqData)
+    val byteWordMask = UIntToOH(reqAddr(1, 0), 4)
+
     val o = offers(source)
-    o.valid := pending
+    o.valid := pending && !reqLocal
     o.txn := txnFor(reqAddr, 0.U, reqWrite, source)
-    writeData(source) := Fill(4, reqData)
-    writeMask(source) := UIntToOH(reqAddr(1, 0), 4)
+    writeData(source) := byteWordData
+    writeMask(source) := byteWordMask
+
+    for ((r, hit) <- Seq((0, reqCpuRam), (1, reqPpuVram))) {
+      bramOffers(r)(source).valid := pending && hit
+      bramOffers(r)(source).word := reqAddr(10, 2)
+      bramOffers(r)(source).write := reqWrite
+      bramOffers(r)(source).data := byteWordData
+      bramOffers(r)(source).mask := byteWordMask
+    }
 
     val inflightByte = Reg(UInt(2.W))
     val inflightWord = Reg(UInt(23.W))
-    when (accepted(source)) {
+    when (anyAccepted(source)) {
       pending := false.B
       when (!reqWrite) {
         inFlightRead := true.B
@@ -296,13 +402,14 @@ class NesMemory(config: SdramEngine.Config) extends Module {
         inflightWord := reqAddr(24, 2)
       }
     }
-    when (readFor(source)) {
+    when (anyReadFor(source)) {
       inFlightRead := false.B
-      dout := read.bits.data.asTypeOf(Vec(4, UInt(8.W)))(inflightByte)
-      doutGen := doutGen + 1.U
-      // Install into this channel's 32-bit last-word cache unless invalidated
-      // by a concurrent write to the same word.
-      when (!snoopInvalidateAll && !(snoopWriteValid && snoopWriteWord === inflightWord)) {
+      dout := anyReadData(source).asTypeOf(Vec(4, UInt(8.W)))(inflightByte)
+      bumpDoutGen()
+      // Install SDRAM reads into this channel's 32-bit last-word cache unless
+      // invalidated by a concurrent write to the same word. Skip local BRAM
+      // reads so zero-page/stack/nametable accesses don't evict PRG/CHR cache.
+      when (readFor(source) && !snoopInvalidateAll && !(snoopWriteValid && snoopWriteWord === inflightWord)) {
         cacheValid := true.B
         cacheWord := inflightWord
         cacheData := read.bits.data
@@ -313,19 +420,29 @@ class NesMemory(config: SdramEngine.Config) extends Module {
     ssRestore.foreach { value =>
       when (first && io.ssLoad) {
         dout := value
-        doutGen := doutGen + 1.U
+        bumpDoutGen()
         cacheValid := false.B
       }
     }
 
-    ch.dout := dout1x
-    ch.busy := pending || inFlightRead || (doutGen =/= doutGenAck)
-    (dout1x, pending)
+    val outData = doutGenOpt match {
+      case Some(doutGen) =>
+        val dout1x = withClockAndReset(io.clk1x, io.reset1x) { RegNext(dout, 0.U(8.W)) }
+        val doutGen1x = withClockAndReset(io.clk1x, io.reset1x) { RegNext(doutGen, 0.U(2.W)) }
+        ch.dout := dout1x
+        ch.busy := pending || inFlightRead || (doutGen =/= doutGen1x)
+        dout1x
+      case None =>
+        ch.dout := dout
+        ch.busy := pending || inFlightRead
+        dout
+    }
+    (outData, pending)
   }
 
-  val (ch0Dout, ch0Pending) = wireByteChannel(io.ch0, Source.Ch0, Some(io.ssIn(7, 0)))
-  val (ch1Dout, _) = wireByteChannel(io.ch1, Source.Ch1, Some(io.ssIn(15, 8)))
-  wireByteChannel(io.ch2, Source.Ch2, None)
+  val (ch0Dout, ch0Pending) = wireByteChannel(io.ch0, Source.Ch0, Some(io.ssIn(7, 0)), useDout1x = false)
+  val (ch1Dout, _) = wireByteChannel(io.ch1, Source.Ch1, Some(io.ssIn(15, 8)), useDout1x = true)
+  wireByteChannel(io.ch2, Source.Ch2, None, useDout1x = true)
   io.ch0Pending := ch0Pending
   io.ssOut := Cat(ch1Dout, ch0Dout)
 
