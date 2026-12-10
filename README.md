@@ -22,6 +22,7 @@ Check out the [announcement blog post](https://eli.lipsitz.net/posts/introducing
 * Load and play ROM files from a microSD card (with built-in support for rumble, clock, accelerometer, gyroscope)
 * Multiplayer link cable functionality
 * Custom, from-scratch Game Boy and Game Boy Advance FPGA cores with great game compatibility
+* Experimental NES core, ported from [MiSTer](https://github.com/MiSTer-devel/NES_MiSTer) (see [docs/nes.md](docs/nes.md))
 * Experimental SNES core, ported from [MiSTer](https://github.com/MiSTer-devel/SNES_MiSTer) (see [docs/snes.md](docs/snes.md))
 * Experimental PlayStation core, ported from [MiSTer](https://github.com/MiSTer-devel/PSX_MiSTer) (see [docs/psx.md](docs/psx.md))
 * 14+ hour battery life 
@@ -30,8 +31,9 @@ Check out the [announcement blog post](https://eli.lipsitz.net/posts/introducing
 
 ## Additional Cores
 
-This fork adds two external cores for revision 4 hardware. Both work on stock firmware (`v1.1.0-beta.5` or newer) as well as this repo's firmware:
+This fork adds three external cores for revision 4 hardware. All three work on stock firmware (`v1.1.0-beta.5` or newer) as well as this repo's firmware:
 
+* **NES (`jeremy.NES`)**: MiSTer NES port with iNES/NES 2.0, FDS, NSF, expansion audio, save states, CRT filter, and 4-player dock multiplayer — see [docs/nes.md](docs/nes.md).
 * **SNES (`jeremy.SNES`)**: MiSTer SNES port with Super FX, SA-1, CX4, DSP-1/2/3/4, and S-DD1 support, save states, and CRT filter — see [docs/snes.md](docs/snes.md) (and [docs/snes-external-core.md](docs/snes-external-core.md) for the external-core interface).
 * **PlayStation (`jeremy.PSX`)**: MiSTer PlayStation port with on-demand `.cue`/`.bin` disc reading, memory cards, save states, CRT filter, and dock/gamepad support — see [docs/psx.md](docs/psx.md).
 
