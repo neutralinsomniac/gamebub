@@ -34,12 +34,20 @@ class NesMemorySpec extends AnyFreeSpec {
       val hostRdata = Output(UInt(32.W))
       val hostDone = Output(Bool())
 
+      val stEn = Input(Bool())
+      val stWr = Input(Bool())
+      val stAddr = Input(UInt(25.W))
+      val stWdata = Input(UInt(32.W))
+      val stRdata = Output(UInt(32.W))
+      val stDone = Output(Bool())
+
       val ch0Addr = Input(UInt(25.W))
       val ch0Rd = Input(Bool())
       val ch0Wr = Input(Bool())
       val ch0Din = Input(UInt(8.W))
       val ch0Dout = Output(UInt(8.W))
       val ch0Busy = Output(Bool())
+      val ch0Pending = Output(Bool())
 
       val ch1Addr = Input(UInt(25.W))
       val ch1Rd = Input(Bool())
@@ -91,11 +99,13 @@ class NesMemorySpec extends AnyFreeSpec {
     io.hostRdata := mem.io.host.dataRead
     io.hostDone := mem.io.host.done
 
-    mem.io.streamer.enable := false.B
-    mem.io.streamer.write := false.B
-    mem.io.streamer.address := 0.U
-    mem.io.streamer.dataWrite := 0.U
+    mem.io.streamer.enable := io.stEn
+    mem.io.streamer.write := io.stWr
+    mem.io.streamer.address := io.stAddr
+    mem.io.streamer.dataWrite := io.stWdata
     mem.io.streamer.writeStrobe := "b1111".U
+    io.stRdata := mem.io.streamer.dataRead
+    io.stDone := mem.io.streamer.done
 
     mem.io.ch0.addr := io.ch0Addr
     mem.io.ch0.rd := io.ch0Rd
@@ -103,6 +113,7 @@ class NesMemorySpec extends AnyFreeSpec {
     mem.io.ch0.din := io.ch0Din
     io.ch0Dout := mem.io.ch0.dout
     io.ch0Busy := mem.io.ch0.busy
+    io.ch0Pending := mem.io.ch0Pending
 
     mem.io.ch1.addr := io.ch1Addr
     mem.io.ch1.rd := io.ch1Rd
@@ -435,6 +446,90 @@ class NesMemorySpec extends AnyFreeSpec {
       step1x()
       val stallPct = 100.0 * stallCycles / totalCycles
       assert(stallPct < 1.0, f"Unexpectedly high NES stall rate: $stallCycles/$totalCycles ($stallPct%.2f%%)")
+
+      // 9. Exact NesRomLoader patterns under concurrent Host verify_file reads:
+      // (a) Streamer biosRead/biosWrite copy across a 1 KiB row boundary (0x3B03F0 -> 0x0003F0, 64 bytes)
+      // (b) Streamer fetchWord (0x400000+) -> 4x ch0 byte writes (0x3C0010+) with concurrent Host reads
+      for (i <- 0 until 16) {
+        val pat = 0xA5000000L | (i.toLong << 16) | (0x5A00L + i)
+        hostWrite(0x3B03F0 + i * 4, pat)
+        hostWrite(0x0003F0 + i * 4, 0L)
+      }
+      // Exact NesRomLoader biosRead -> biosWrite FSM (0 idle cycles between states)
+      for (i <- 0 until 16) {
+        dut.io.stEn.poke(true.B)
+        dut.io.stWr.poke(false.B)
+        dut.io.stAddr.poke((0x3B03F0 + i * 4).U)
+        dut.io.stWdata.poke(0.U)
+        while ({ step1x(); !dut.io.stDone.peek().litToBoolean }) {}
+        val word = dut.io.stRdata.peek().litValue.toLong
+        dut.io.stWr.poke(true.B)
+        dut.io.stAddr.poke((0x0003F0 + i * 4).U)
+        dut.io.stWdata.poke(word.U)
+        while ({ step1x(); !dut.io.stDone.peek().litToBoolean }) {}
+      }
+      dut.io.stEn.poke(false.B)
+      dut.io.stWr.poke(false.B)
+      step1x()
+      for (i <- 0 until 16) {
+        val expected = 0xA5000000L | (i.toLong << 16) | (0x5A00L + i)
+        val got = hostRead(0x0003F0 + i * 4)
+        assert(got == expected, f"BIOS copy corrupted at word $i (0x${0x0003F0 + i * 4}%x): got 0x$got%08x, expected 0x$expected%08x")
+      }
+
+      // (b) Exact NesRomLoader fetchWord -> 4x ch0 writes to 0x3C0010+ with concurrent Host reads
+      val fdsBytes = (0 until 64).map(i => (0x01 + i * 7) & 0xFF)
+      for (w <- 0 until 16) {
+        val word = fdsBytes(w * 4).toLong | (fdsBytes(w * 4 + 1).toLong << 8) |
+          (fdsBytes(w * 4 + 2).toLong << 16) | (fdsBytes(w * 4 + 3).toLong << 24)
+        hostWrite(0x400010 + w * 4, word & 0xFFFFFFFFL)
+        hostWrite(0x3C0010 + w * 4, 0L)
+      }
+      var hostToggle = 0
+      def tickWithHost(): Unit = {
+        // Interleave Host verify_file reads to Bank 0 (0x400800) every few cycles
+        if (hostToggle % 5 == 0) {
+          dut.io.hostEn.poke(true.B)
+          dut.io.hostWr.poke(false.B)
+          dut.io.hostAddr.poke(0x400800.U)
+        } else if (dut.io.hostDone.peek().litToBoolean) {
+          dut.io.hostEn.poke(false.B)
+        }
+        hostToggle += 1
+        step1x()
+      }
+      for (w <- 0 until 16) {
+        dut.io.stEn.poke(true.B)
+        dut.io.stWr.poke(false.B)
+        dut.io.stAddr.poke((0x400010 + w * 4).U)
+        while ({ tickWithHost(); !dut.io.stDone.peek().litToBoolean }) {}
+        val word = dut.io.stRdata.peek().litValue.toLong
+        dut.io.stEn.poke(false.B)
+        for (b <- 0 until 4) {
+          val byteVal = ((word >> (b * 8)) & 0xFFL).toInt
+          val dstAddr = 0x3C0010 + w * 4 + b
+          dut.io.ch0Addr.poke(dstAddr.U)
+          dut.io.ch0Din.poke(byteVal.U)
+          dut.io.ch0Wr.poke(true.B)
+          tickWithHost() // feedByte
+          dut.io.ch0Wr.poke(false.B)
+          var t = 0
+          do {
+            tickWithHost() // waitWrite
+            t += 1
+          } while (dut.io.ch0Pending.peek().litToBoolean && t < 50)
+          assert(!dut.io.ch0Pending.peek().litToBoolean)
+        }
+      }
+      dut.io.hostEn.poke(false.B)
+      step1x()
+      val gotFds = (0 until 64).map(i => ch1Read(0x3C0010 + i))
+      assert(
+        gotFds == fdsBytes,
+        s"FDS bytes corrupted in SDRAM: first mismatch at idx ${gotFds.zip(fdsBytes).indexWhere { case (a, b) => a != b }} " +
+          s"got=${gotFds.take(16).map(x => f"$x%02x").mkString(" ")} " +
+          s"expected=${fdsBytes.take(16).map(x => f"$x%02x").mkString(" ")}",
+      )
       assert(model.errors.isEmpty, model.errors.mkString("\n"))
     }
   }

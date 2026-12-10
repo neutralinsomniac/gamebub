@@ -28,7 +28,6 @@
       "extensions": ["sav"],
       "optional": true,
       "dependent_on_0": true,
-      "initialize": true,
       "save_on_pause": true,
       "address": "0x303C0000",
       "max_size": "0x40000",

@@ -82,9 +82,11 @@ class NesRomLoaderSpec extends AnyFreeSpec {
       0xAA, 0xBB, 0xCC, 0xDD,
     )
     val init = mutable.Map[Long, Long]()
-    // Dirty CPU-RAM and CHR-VRAM that must be cleared
+    // Dirty CPU-RAM, CHR-VRAM, and CARTRAM that must be cleared
     init(NesRomLoader.CpuRamBase) = 0xDEADBEEFL
     init(NesRomLoader.VramBase) = 0x12345678L
+    init(NesRomLoader.CartRamBase) = 0xFFFFFFFFL
+    init(NesRomLoader.CartRamBase + NesRomLoader.CartRamSize - 4) = 0xCAFEBABEL
     for (i <- romBytes.indices by 4) {
       val w = romBytes(i).toLong | (romBytes(i + 1).toLong << 8) | (romBytes(i + 2).toLong << 16) | (romBytes(i + 3).toLong << 24)
       init(NesRomLoader.StagingBase + i) = w
@@ -117,8 +119,71 @@ class NesRomLoaderSpec extends AnyFreeSpec {
       assert(streamed.toSeq == romBytes, s"streamed bytes mismatch: $streamed")
       assert(sdram(NesRomLoader.CpuRamBase) == 0L, "CPU-RAM was not cleared")
       assert(sdram(NesRomLoader.VramBase) == 0L, "CHR-VRAM was not cleared")
+      assert(sdram(NesRomLoader.CartRamBase) == 0L, "CARTRAM start was not cleared")
+      assert(sdram(NesRomLoader.CartRamBase + NesRomLoader.CartRamSize - 4) == 0L, "CARTRAM end was not cleared")
       assert(!dut.io.isFds.peek().litToBoolean)
       assert(!dut.io.isNsf.peek().litToBoolean)
+    }
+  }
+
+  "detects FDS image, clears CARTRAM before streaming, tracks maxDiskside, and copies BIOS" in {
+    val fdsBytes = Seq(
+      0x46, 0x44, 0x53, 0x1A, // "FDS\x1A"
+      0x02, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+      0x01, 0x2A, 0x4E, 0x49, // Block 1 start: 0x01 "*NI"
+    )
+    val init = mutable.Map[Long, Long]()
+    init(NesRomLoader.CartRamBase) = 0xFFFFFFFFL
+    init(NesRomLoader.CartRamBase + 0x10) = 0xFFFFFFFFL
+    for (i <- fdsBytes.indices by 4) {
+      val w = fdsBytes(i).toLong | (fdsBytes(i + 1).toLong << 8) | (fdsBytes(i + 2).toLong << 16) | (fdsBytes(i + 3).toLong << 24)
+      init(NesRomLoader.StagingBase + i) = w
+    }
+    for (i <- 0 until NesRomLoader.FdsBiosSize by 4) {
+      init(NesRomLoader.FdsBiosStageBase + i) = 0xB0000000L + i
+    }
+
+    runWithMemory(init.toMap) { (dut, sdram, eeprom) =>
+      val streamed = mutable.ArrayBuffer[Int]()
+      dut.io.biosLoaded.poke(true.B)
+      dut.io.start.poke(true.B)
+      dut.io.op.poke(NesRomLoader.Op.loadRom)
+      dut.io.romSize.poke(fdsBytes.length.U)
+      dut.clock.step()
+      dut.io.start.poke(false.B)
+
+      var cycles = 0
+      var sawReset = false
+      while (dut.io.busy.peek().litToBoolean && cycles < 300000) {
+        if (dut.io.loaderReset.peek().litToBoolean) {
+          sawReset = true
+          assert(dut.io.loaderFiletype.peek().litValue == 4, "expected type_fds (bit 2)")
+          // CARTRAM must already be cleared before GameLoader receives bytes
+          assert(sdram(NesRomLoader.CartRamBase) == 0L)
+          assert(sdram(NesRomLoader.CartRamBase + 0x10) == 0L)
+        }
+        // Simulate GameLoader writing side 1 (0x3D0010 -> bits 17:16 == 1) on the final byte
+        if (dut.io.loaderIndataClk.peek().litToBoolean && streamed.length == fdsBytes.length - 1) {
+          dut.io.loaderMemAddr.poke(0x03D_0010.U)
+          dut.io.loaderMemWrite.poke(true.B)
+        } else {
+          dut.io.loaderMemWrite.poke(false.B)
+        }
+        if (streamed.length == fdsBytes.length && !dut.io.loaderDownloading.peek().litToBoolean) {
+          dut.io.loaderDone.poke(true.B)
+        }
+        serviceCycle(dut, sdram, eeprom, streamed)
+        cycles += 1
+      }
+      assert(!dut.io.busy.peek().litToBoolean, "FDS loader did not finish")
+      assert(sawReset)
+      assert(streamed.toSeq == fdsBytes)
+      assert(dut.io.isFds.peek().litToBoolean)
+      assert(dut.io.maxDiskside.peek().litValue == 1)
+      assert(sdram(NesRomLoader.FdsBiosDestBase) == 0xB0000000L)
+      assert(sdram(NesRomLoader.FdsBiosDestBase + 0x1FFC) == 0xB0001FFCL)
     }
   }
 
