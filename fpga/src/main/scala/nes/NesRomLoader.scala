@@ -17,8 +17,9 @@ object NesRomLoader {
   val CpuRamSize = 0x800 // 2 KiB
   val VramBase = 0x03A_0000L
   val VramSize = 0x800 // 2 KiB
-  /** CARTRAM / EEPROM transfer base in SDRAM (cleared/loaded by files.json id 2). */
+  /** CARTRAM / FDS disk / EEPROM transfer base in SDRAM (256 KiB at 0x3C0000..0x3FFFFF). */
   val CartRamBase = 0x03C_0000L
+  val CartRamSize = 0x4_0000 // 256 KiB
   val EepromSize = 0x800 // 2 KiB
 
   /** Little-endian 32-bit magic values at offset 0 of uploaded ROM. */
@@ -85,6 +86,7 @@ class NesRomLoader extends Module {
     val idle,
       clearCpuRam,
       clearVram,
+      clearCartRam,
       readMagic,
       resetLoader,
       fetchWord,
@@ -192,6 +194,23 @@ class NesRomLoader extends Module {
       io.mem.dataWrite := 0.U
       when (io.mem.done) {
         when (offset === (VramSize - 4).U) {
+          offset := 0.U
+          state := State.clearCartRam
+        } .otherwise {
+          offset := offset + 4.U
+        }
+      }
+    }
+
+    // Clear 256 KiB CARTRAM / FDS disk region (0x3C0000..0x3FFFFF) before
+    // GameLoader writes an FDS disk image (and before any .sav overlays it).
+    is (State.clearCartRam) {
+      io.mem.enable := true.B
+      io.mem.write := true.B
+      io.mem.address := CartRamBase.U(25.W) + offset
+      io.mem.dataWrite := 0.U
+      when (io.mem.done) {
+        when (offset === (CartRamSize - 4).U) {
           state := State.readMagic
         } .otherwise {
           offset := offset + 4.U

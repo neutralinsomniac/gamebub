@@ -285,12 +285,22 @@ class NesMemory(config: SdramEngine.Config) extends Module {
       bramOffers(r)(source).mask := reqMask
     }
 
-    when (anyAccepted(source)) {
+    when (bramAccepted(source)) {
       acceptedReg := true.B
       when (reqWrite) {
         active := false.B
         doneFlag := true.B
       }
+    }
+    when (accepted(source)) {
+      acceptedReg := true.B
+    }
+    // Wait for SdramEngine to actually sample writeData/writeMask on writeTake
+    // before completing an SDRAM write (prevents the next request from clobbering
+    // reqData/reqMask during precharge/activate/readToWrite delays).
+    when (active && acceptedReg && reqWrite && engine.io.writeTake && engine.io.writeSource === source.U) {
+      active := false.B
+      doneFlag := true.B
     }
     when (anyReadFor(source)) {
       respData := anyReadData(source)
@@ -315,9 +325,12 @@ class NesMemory(config: SdramEngine.Config) extends Module {
     val oldWr = RegInit(false.B)
     val pending = RegInit(false.B)
     val inFlightRead = RegInit(false.B)
+    val inFlightWrite = RegInit(false.B)
     val reqAddr = Reg(UInt(25.W))
     val reqWrite = Reg(Bool())
     val reqData = Reg(UInt(8.W))
+    val inflightWriteData = Reg(UInt(32.W))
+    val inflightWriteMask = Reg(UInt(4.W))
 
     val cacheValid = RegInit(false.B)
     val cacheWord = Reg(UInt(23.W))
@@ -379,10 +392,10 @@ class NesMemory(config: SdramEngine.Config) extends Module {
     val byteWordMask = UIntToOH(reqAddr(1, 0), 4)
 
     val o = offers(source)
-    o.valid := pending && !reqLocal
+    o.valid := pending && !reqLocal && !inFlightWrite
     o.txn := txnFor(reqAddr, 0.U, reqWrite, source)
-    writeData(source) := byteWordData
-    writeMask(source) := byteWordMask
+    writeData(source) := inflightWriteData
+    writeMask(source) := inflightWriteMask
 
     for ((r, hit) <- Seq((0, reqCpuRam), (1, reqPpuVram))) {
       bramOffers(r)(source).valid := pending && hit
@@ -400,7 +413,14 @@ class NesMemory(config: SdramEngine.Config) extends Module {
         inFlightRead := true.B
         inflightByte := reqAddr(1, 0)
         inflightWord := reqAddr(24, 2)
+      } .elsewhen (accepted(source)) {
+        inFlightWrite := true.B
+        inflightWriteData := byteWordData
+        inflightWriteMask := byteWordMask
       }
+    }
+    when (inFlightWrite && engine.io.writeTake && engine.io.writeSource === source.U) {
+      inFlightWrite := false.B
     }
     when (anyReadFor(source)) {
       inFlightRead := false.B
@@ -430,14 +450,14 @@ class NesMemory(config: SdramEngine.Config) extends Module {
         val dout1x = withClockAndReset(io.clk1x, io.reset1x) { RegNext(dout, 0.U(8.W)) }
         val doutGen1x = withClockAndReset(io.clk1x, io.reset1x) { RegNext(doutGen, 0.U(2.W)) }
         ch.dout := dout1x
-        ch.busy := pending || inFlightRead || (doutGen =/= doutGen1x)
+        ch.busy := pending || inFlightRead || inFlightWrite || (doutGen =/= doutGen1x)
         dout1x
       case None =>
         ch.dout := dout
-        ch.busy := pending || inFlightRead
+        ch.busy := pending || inFlightRead || inFlightWrite
         dout
     }
-    (outData, pending)
+    (outData, pending || inFlightWrite)
   }
 
   val (ch0Dout, ch0Pending) = wireByteChannel(io.ch0, Source.Ch0, Some(io.ssIn(7, 0)), useDout1x = false)

@@ -179,7 +179,6 @@ class HandheldNes extends Module with Core {
 
   val romFileSize = RegInit(0.U(25.W))
   val biosLoaded = RegInit(false.B)
-  val saveLoaded = RegInit(false.B)
   val saveDirty = RegInit(false.B)
 
   //////////////////////////////////
@@ -766,9 +765,9 @@ class HandheldNes extends Module with Core {
           commandHostState := CommandState.error
         } .otherwise {
           regCoreSetup := true.B
-          when (saveLoaded) {
-            pendingEepromLoad := true.B
-          }
+          // Always sync EEPROM BRAM from 0x3C0000 for Mapper 16/159 (copies the
+          // loaded .sav if present, or the freshly zeroed CARTRAM otherwise).
+          pendingEepromLoad := true.B
         }
       } .elsewhen (command === HostV0.CommandCoreRun.U) {
         regCoreReset := false.B
@@ -785,7 +784,6 @@ class HandheldNes extends Module with Core {
         }
         when (fileId === FileId.Rom.U) {
           saveDirty := false.B
-          saveLoaded := false.B
           pendingBiosCopy := false.B
           pendingEepromLoad := false.B
         }
@@ -809,7 +807,6 @@ class HandheldNes extends Module with Core {
             pendingBiosCopy := true.B
           }
         } .elsewhen (fileId === FileId.Save.U) {
-          saveLoaded := loaded
           saveDirty := false.B
         }
         for (slot <- 0 until SaveState.Slots) {
