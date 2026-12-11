@@ -23,10 +23,14 @@ class NesRomLoaderSpec extends AnyFreeSpec {
       dut.io.biosLoaded.poke(false.B)
       dut.io.mem.done.poke(false.B)
       dut.io.mem.dataRead.poke(0.U)
+      dut.io.dma.done.poke(false.B)
       dut.io.loaderMemAddr.poke(0.U)
       dut.io.loaderMemWrite.poke(false.B)
       dut.io.loaderDone.poke(false.B)
       dut.io.loaderError.poke(false.B)
+      dut.io.loaderPrgSize.poke(0.U)
+      dut.io.loaderChrSize.poke(0.U)
+      dut.io.loaderExtraSize.poke(0.U)
       dut.io.ch0Busy.poke(false.B)
       dut.io.eepromDout.poke(0.U)
       dut.clock.step(2)
@@ -55,6 +59,21 @@ class NesRomLoaderSpec extends AnyFreeSpec {
       dut.io.mem.done.poke(false.B)
     }
 
+    // 1-cycle DMA model (mirrors NesMemory.dma enable/done handshake)
+    if (dut.io.dma.enable.peek().litToBoolean && !dut.io.dma.done.peek().litToBoolean) {
+      val isClear = dut.io.dma.clear.peek().litToBoolean
+      val src = dut.io.dma.srcAddr.peek().litValue.toLong & ~3L
+      val dst = dut.io.dma.dstAddr.peek().litValue.toLong & ~3L
+      val words = dut.io.dma.wordCount.peek().litValue.toInt
+      for (w <- 0 until words) {
+        val d = dst + w * 4L
+        sdram(d) = if (isClear) 0L else sdram.getOrElse(src + w * 4L, 0L)
+      }
+      dut.io.dma.done.poke(true.B)
+    } else {
+      dut.io.dma.done.poke(false.B)
+    }
+
     // EEPROM BRAM model (synchronous 1-cycle read, write on rising edge)
     val eAddr = dut.io.eepromAddr.peek().litValue.toInt
     val eWr = dut.io.eepromWren.peek().litToBoolean
@@ -72,15 +91,19 @@ class NesRomLoaderSpec extends AnyFreeSpec {
     dut.io.eepromDout.poke(eeprom(eAddr).U)
   }
 
-  "detects iNES magic, clears RAM, and streams ROM bytes to GameLoader" in {
-    // Put a 20-byte fake .nes file at StagingBase (0x040_0000)
-    val romBytes = Seq(
+  "detects iNES magic, clears RAM, feeds 16-byte header to GameLoader, and DMA-copies PRG/CHR/Extra" in {
+    // Action 52 NES 2.0 header (Mapper 228) followed by small PRG + CHR + Extra payload words
+    val headerBytes = Seq(
       0x4E, 0x45, 0x53, 0x1A, // "NES\x1A"
-      0x01, 0x00, 0x00, 0x00,
+      0x60, 0x40, 0x40, 0xE8, // 1.5 MiB PRG, 512 KiB CHR, Mapper 228, NES 2.0
       0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00,
-      0xAA, 0xBB, 0xCC, 0xDD,
+      0x00, 0x00, 0x00, 0x01,
     )
+    val prgBytes = Seq(0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88) // 8 bytes
+    val chrBytes = Seq(0xAA, 0xBB, 0xCC, 0xDD)                         // 4 bytes
+    val extraBytes = Seq(0xDE, 0xAD, 0xBE, 0xEF)                       // 4 bytes
+    val romBytes = headerBytes ++ prgBytes ++ chrBytes ++ extraBytes
+
     val init = mutable.Map[Long, Long]()
     // Dirty CPU-RAM, CHR-VRAM, and CARTRAM that must be cleared
     init(NesRomLoader.CpuRamBase) = 0xDEADBEEFL
@@ -107,20 +130,28 @@ class NesRomLoaderSpec extends AnyFreeSpec {
           sawReset = true
           assert(dut.io.loaderFiletype.peek().litValue == 2, "expected type_nes (bit 1)")
         }
-        // Once all bytes are streamed and downloading drops, assert loaderDone
-        if (streamed.length == romBytes.length && !dut.io.loaderDownloading.peek().litToBoolean) {
+        // Once the 16-byte header is streamed and downloading drops, GameLoader reports sizes and done
+        if (streamed.length == 16 && !dut.io.loaderDownloading.peek().litToBoolean) {
+          dut.io.loaderPrgSize.poke(prgBytes.length.U)
+          dut.io.loaderChrSize.poke(chrBytes.length.U)
+          dut.io.loaderExtraSize.poke(extraBytes.length.U)
           dut.io.loaderDone.poke(true.B)
         }
         serviceCycle(dut, sdram, eeprom, streamed)
         cycles += 1
       }
       assert(!dut.io.busy.peek().litToBoolean, "loader did not finish")
+      assert(!dut.io.error.peek().litToBoolean, "unexpected loader error")
       assert(sawReset, "GameLoader was not reset")
-      assert(streamed.toSeq == romBytes, s"streamed bytes mismatch: $streamed")
+      assert(streamed.toSeq == headerBytes, s"expected only 16-byte header streamed to GameLoader, got ${streamed.length} bytes")
       assert(sdram(NesRomLoader.CpuRamBase) == 0L, "CPU-RAM was not cleared")
       assert(sdram(NesRomLoader.VramBase) == 0L, "CHR-VRAM was not cleared")
       assert(sdram(NesRomLoader.CartRamBase) == 0L, "CARTRAM start was not cleared")
       assert(sdram(NesRomLoader.CartRamBase + NesRomLoader.CartRamSize - 4) == 0L, "CARTRAM end was not cleared")
+      assert(sdram(NesRomLoader.PrgDestBase) == 0x44332211L, "PRG word 0 mismatch")
+      assert(sdram(NesRomLoader.PrgDestBase + 4) == 0x88776655L, "PRG word 1 mismatch")
+      assert(sdram(NesRomLoader.ChrDestBase) == 0xDDCCBBAAL, "CHR word 0 mismatch")
+      assert(sdram(NesRomLoader.ExtraDestBase) == 0xEFBEADDEL, "Extra word 0 mismatch")
       assert(!dut.io.isFds.peek().litToBoolean)
       assert(!dut.io.isNsf.peek().litToBoolean)
     }

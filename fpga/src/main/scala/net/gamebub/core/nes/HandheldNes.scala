@@ -331,6 +331,7 @@ class HandheldNes extends Module with Core {
   romLoader.io.romSize := romFileSize
   romLoader.io.biosLoaded := biosLoaded
   memory.io.streamer <> romLoader.io.mem
+  memory.io.dma <> romLoader.io.dma
 
   //////////////////////////////////
   // NES Core (gated clock for PAL pacing & rare SDRAM stall protection)
@@ -387,6 +388,9 @@ class HandheldNes extends Module with Core {
   romLoader.io.loaderMemWrite := core.loader_mem_write
   romLoader.io.loaderDone := core.loader_done
   romLoader.io.loaderError := core.loader_error
+  romLoader.io.loaderPrgSize := core.loader_prg_size
+  romLoader.io.loaderChrSize := core.loader_chr_size
+  romLoader.io.loaderExtraSize := core.loader_extra_size
 
   core.eeprom_clk := clk1x
   core.eeprom_addr := romLoader.io.eepromAddr

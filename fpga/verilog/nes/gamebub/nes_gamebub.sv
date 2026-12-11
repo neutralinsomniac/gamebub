@@ -49,6 +49,9 @@ module nes_gamebub (
 	output        loader_busy,
 	output        loader_done,
 	output        loader_error,
+	output [21:0] loader_prg_size,
+	output [21:0] loader_chr_size,
+	output [24:0] loader_extra_size,
 	output [63:0] mapper_flags_out,
 	output  [1:0] diskside_out,
 	input   [1:0] max_diskside,
@@ -177,6 +180,9 @@ GameLoader loader (
 	.busy        (loader_busy),
 	.done        (loader_done),
 	.error       (loader_error),
+	.prg_size_out(loader_prg_size),
+	.chr_size_out(loader_chr_size),
+	.extra_size_out(loader_extra_size),
 	.rom_loaded  (rom_loaded_w)
 );
 
@@ -446,6 +452,9 @@ module GameLoader (
 	output reg    busy,
 	output reg    done,
 	output reg    error,
+	output [21:0] prg_size_out,
+	output [21:0] chr_size_out,
+	output [24:0] extra_size_out,
 	output reg    rom_loaded
 );
 
@@ -489,6 +498,10 @@ always @(posedge clk) begin
 	chr_ram_size <= is_nes20 ? (22'd64 << chrram) : 22'h2000;
 	chr_mask <= mask(|chr_size2 ? chr_size2[21:11] : chr_ram_size[21:11]);
 end
+
+assign prg_size_out = prg_size2;
+assign chr_size_out = chr_size2;
+assign extra_size_out = ({ines2mapper[1:0], mapper} == 10'd413) ? 25'b0_1000_0000_0000_0000_0000_0000 : 25'd0;
 
 wire [2:0] prg_size = prgrom <= 1  ? 3'd0 :
 	prgrom <= 2  ? 3'd1 :

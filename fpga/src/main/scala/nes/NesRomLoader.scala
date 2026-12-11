@@ -7,6 +7,10 @@ import lib.mem.MemoryInterface
 object NesRomLoader {
   /** Raw uploaded ROM staging base in SDRAM (12 MiB: 0x040_0000..0x0FF_FFFF). */
   val StagingBase = 0x040_0000L
+  /** NES PRG-ROM, CHR-ROM, and Mapper 413 extra-ROM destination bases in SDRAM. */
+  val PrgDestBase = 0x000_0000L
+  val ChrDestBase = 0x020_0000L
+  val ExtraDestBase = 0x100_0000L
   /** Optional FDS BIOS staging base in SDRAM (8 KiB: 0x03B_0000..0x03B_1FFF). */
   val FdsBiosStageBase = 0x03B_0000L
   /** FDS BIOS destination in NES SDRAM map (0x000_0000..0x000_1FFF). */
@@ -61,6 +65,8 @@ class NesRomLoader extends Module {
 
     /** 32-bit SDRAM port (NesMemory.streamer). */
     val mem = Flipped(new MemoryInterface(addressWidth = 25, dataWidth = 32))
+    /** Bulk clk4x SDRAM DMA port (NesMemory.dma) for fast CARTRAM clear, BIOS copy, and .nes PRG/CHR/Extra copy. */
+    val dma = Flipped(new NesMemory.DmaPort)
 
     /** GameLoader pins on `nes_gamebub`. */
     val loaderReset = Output(Bool())
@@ -72,6 +78,9 @@ class NesRomLoader extends Module {
     val loaderMemWrite = Input(Bool())
     val loaderDone = Input(Bool())
     val loaderError = Input(Bool())
+    val loaderPrgSize = Input(UInt(22.W))
+    val loaderChrSize = Input(UInt(22.W))
+    val loaderExtraSize = Input(UInt(25.W))
     /** High while ch0 SDRAM write is still busy (paces GameLoader bytes). */
     val ch0Busy = Input(Bool())
 
@@ -93,8 +102,10 @@ class NesRomLoader extends Module {
       feedByte,
       waitWrite,
       waitLoaderDone,
-      biosRead,
-      biosWrite,
+      dmaPrg,
+      dmaChr,
+      dmaExtra,
+      dmaBios,
       eepromLoadRead,
       eepromLoadWrite,
       eepromSaveRead,
@@ -105,10 +116,13 @@ class NesRomLoader extends Module {
   val state = RegInit(State.idle)
   val offset = Reg(UInt(25.W))
   val remaining = Reg(UInt(25.W))
+  val bodySrc = Reg(UInt(25.W))
+  val bodyRem = Reg(UInt(25.W))
   val wordBuf = Reg(UInt(32.W))
   val byteIdx = Reg(UInt(2.W))
   val resetCnt = Reg(UInt(3.W))
   val filetype = RegInit(0.U(4.W))
+  val isNesReg = RegInit(false.B)
   val isFdsReg = RegInit(false.B)
   val isNsfReg = RegInit(false.B)
   val errorReg = RegInit(false.B)
@@ -126,6 +140,12 @@ class NesRomLoader extends Module {
   io.mem.address := 0.U
   io.mem.dataWrite := 0.U
   io.mem.writeStrobe := "b1111".U
+
+  io.dma.enable := false.B
+  io.dma.clear := false.B
+  io.dma.srcAddr := 0.U
+  io.dma.dstAddr := 0.U
+  io.dma.wordCount := 0.U
 
   io.loaderReset := state === State.resetLoader
   io.loaderDownloading := state === State.fetchWord || state === State.feedByte || state === State.waitWrite
@@ -155,8 +175,7 @@ class NesRomLoader extends Module {
             state := State.clearCpuRam
           }
           is (Op.copyFdsBios) {
-            offset := 0.U
-            state := State.biosRead
+            state := State.dmaBios
           }
           is (Op.loadEeprom) {
             offset := 0.U
@@ -202,23 +221,22 @@ class NesRomLoader extends Module {
       }
     }
 
-    // Clear 256 KiB CARTRAM / FDS disk region (0x3C0000..0x3FFFFF) before
-    // GameLoader writes an FDS disk image (and before any .sav overlays it).
+    // Clear 256 KiB CARTRAM / FDS disk region (0x3C0000..0x3FFFFF) via burst DMA (~1.7 ms)
+    // before GameLoader writes an FDS disk image (and before any .sav overlays it).
     is (State.clearCartRam) {
-      io.mem.enable := true.B
-      io.mem.write := true.B
-      io.mem.address := CartRamBase.U(25.W) + offset
-      io.mem.dataWrite := 0.U
-      when (io.mem.done) {
-        when (offset === (CartRamSize - 4).U) {
-          state := State.readMagic
-        } .otherwise {
-          offset := offset + 4.U
-        }
+      io.dma.enable := true.B
+      io.dma.clear := true.B
+      io.dma.dstAddr := CartRamBase.U(25.W)
+      io.dma.wordCount := (CartRamSize / 4).U(23.W)
+      when (io.dma.done) {
+        state := State.readMagic
       }
     }
 
-    // Read first 4 bytes of uploaded ROM to detect .nes / .nsf / .fds
+    // Read first 4 bytes of uploaded ROM to detect .nes / .nsf / .fds.
+    // For .nes files, only the 16-byte iNES/NES 2.0 header is fed to GameLoader
+    // (for header validation, mapper_flags, and PRG/CHR/Extra sizes); the ROM
+    // body is then copied at ~74 MiB/s by the clk4x burst DMA engine.
     is (State.readMagic) {
       io.mem.enable := true.B
       io.mem.write := false.B
@@ -229,11 +247,24 @@ class NesRomLoader extends Module {
         val nsf = m === MagicNsf.U(32.W)
         val fds = !nes && !nsf
         filetype := Cat(nsf, fds, nes, false.B)
+        isNesReg := nes
         isFdsReg := fds
         isNsfReg := nsf
         resetCnt := 0.U
         offset := 0.U
-        state := State.resetLoader
+        when (nes) {
+          when (remaining < 16.U) {
+            errorReg := true.B
+            state := State.idle
+          } .otherwise {
+            bodySrc := (StagingBase + 16).U(25.W)
+            bodyRem := remaining - 16.U
+            remaining := 16.U
+            state := State.resetLoader
+          }
+        } .otherwise {
+          state := State.resetLoader
+        }
       }
     }
 
@@ -282,38 +313,81 @@ class NesRomLoader extends Module {
     is (State.waitLoaderDone) {
       when (io.loaderDone) {
         errorReg := io.loaderError
-        when (isFdsReg && copyBiosAfter && !io.loaderError) {
-          offset := 0.U
-          state := State.biosRead
+        when (io.loaderError) {
+          state := State.idle
+        } .elsewhen (isNesReg) {
+          state := State.dmaPrg
+        } .elsewhen (isFdsReg && copyBiosAfter) {
+          state := State.dmaBios
         } .otherwise {
           state := State.idle
         }
       }
     }
 
-    // Copy 8 KiB FDS BIOS from SDRAM 0x03B_0000 to SDRAM 0x000_0000
-    is (State.biosRead) {
-      io.mem.enable := true.B
-      io.mem.write := false.B
-      io.mem.address := FdsBiosStageBase.U(25.W) + offset
-      when (io.mem.done) {
-        wordBuf := io.mem.dataRead
-        state := State.biosWrite
+    // Bulk-copy .nes PRG-ROM (0x000_0000), CHR-ROM (0x020_0000), and Mapper 413
+    // extra ROM (0x100_0000) directly via the clk4x burst DMA engine.
+    is (State.dmaPrg) {
+      val bytes = Cat(0.U(3.W), io.loaderPrgSize).min(bodyRem)
+      when (bytes === 0.U) {
+        state := State.dmaChr
+      } .otherwise {
+        io.dma.enable := true.B
+        io.dma.clear := false.B
+        io.dma.srcAddr := bodySrc
+        io.dma.dstAddr := PrgDestBase.U(25.W)
+        io.dma.wordCount := (bytes + 3.U)(24, 2)
+        when (io.dma.done) {
+          bodySrc := bodySrc + bytes
+          bodyRem := bodyRem - bytes
+          state := State.dmaChr
+        }
       }
     }
 
-    is (State.biosWrite) {
-      io.mem.enable := true.B
-      io.mem.write := true.B
-      io.mem.address := FdsBiosDestBase.U(25.W) + offset
-      io.mem.dataWrite := wordBuf
-      when (io.mem.done) {
-        when (offset === (FdsBiosSize - 4).U) {
-          state := State.idle
-        } .otherwise {
-          offset := offset + 4.U
-          state := State.biosRead
+    is (State.dmaChr) {
+      val bytes = Cat(0.U(3.W), io.loaderChrSize).min(bodyRem)
+      when (bytes === 0.U) {
+        state := State.dmaExtra
+      } .otherwise {
+        io.dma.enable := true.B
+        io.dma.clear := false.B
+        io.dma.srcAddr := bodySrc
+        io.dma.dstAddr := ChrDestBase.U(25.W)
+        io.dma.wordCount := (bytes + 3.U)(24, 2)
+        when (io.dma.done) {
+          bodySrc := bodySrc + bytes
+          bodyRem := bodyRem - bytes
+          state := State.dmaExtra
         }
+      }
+    }
+
+    is (State.dmaExtra) {
+      val bytes = io.loaderExtraSize.min(bodyRem)
+      when (bytes === 0.U) {
+        state := State.idle
+      } .otherwise {
+        io.dma.enable := true.B
+        io.dma.clear := false.B
+        io.dma.srcAddr := bodySrc
+        io.dma.dstAddr := ExtraDestBase.U(25.W)
+        io.dma.wordCount := (bytes + 3.U)(24, 2)
+        when (io.dma.done) {
+          state := State.idle
+        }
+      }
+    }
+
+    // Copy 8 KiB FDS BIOS from SDRAM 0x03B_0000 to SDRAM 0x000_0000 via burst DMA
+    is (State.dmaBios) {
+      io.dma.enable := true.B
+      io.dma.clear := false.B
+      io.dma.srcAddr := FdsBiosStageBase.U(25.W)
+      io.dma.dstAddr := FdsBiosDestBase.U(25.W)
+      io.dma.wordCount := (FdsBiosSize / 4).U(23.W)
+      when (io.dma.done) {
+        state := State.idle
       }
     }
 
