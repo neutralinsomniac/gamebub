@@ -5,7 +5,7 @@
     "name": "Nintendo (NES)",
     "author": "jeremy",
     "description": "MiSTer NES port with iNES/NES 2.0, FDS, NSF, expansion audio, save states, CRT filter, and dock multiplayer",
-    "version": "0.2.3",
+    "version": "0.2.4",
     "license": "GPL-3.0-or-later"
   },
   "bitstreams": [
