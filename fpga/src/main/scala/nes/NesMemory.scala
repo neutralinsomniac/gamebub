@@ -12,9 +12,14 @@ object NesMemory {
     val Ch1 = 2      // CPU
     val Ch2 = 3      // Savestate SDRAM RAM copy
     val SaveState = 4 // Savestate 64-bit storage port
-    val Streamer = 5  // ROM streamer / BIOS copy / RAM clear
+    val Streamer = 5  // ROM streamer / EEPROM / RAM clear
+    val Dma = 6       // clk4x burst DMA copy/clear engine
   }
   val SourceBits = 3
+  val NumSources = 7
+  /** 64-word (256-byte) LUT-RAM copy buffer, issued in <= 8-word bursts so Host QSPI reads never underflow. */
+  val DmaBufWords = 64
+  val DmaMaxBurstWords = 8
 
   /**
    * 1 KiB rows (512 16-bit columns).
@@ -64,6 +69,16 @@ object NesMemory {
     val done = Output(Bool())
   }
 
+  /** Bulk SDRAM DMA copy/clear port (clk1x handshake, runs in 8-word bursts at clk4x). */
+  class DmaPort extends Bundle {
+    val enable = Input(Bool())
+    val clear = Input(Bool())
+    val srcAddr = Input(UInt(25.W))
+    val dstAddr = Input(UInt(25.W))
+    val wordCount = Input(UInt(23.W))
+    val done = Output(Bool())
+  }
+
   /** Base byte address in SDRAM of the 4 x 2 MiB save-state slots (8 MiB total, 0x180_0000..0x1FF_FFFF). */
   val SaveStateBase = 0x180_0000L
 }
@@ -99,6 +114,7 @@ class NesMemory(config: SdramEngine.Config) extends Module {
     val ch2 = new ByteChannel
     val saveState = new SaveStatePort
     val streamer = new MemoryInterface(addressWidth = 25, dataWidth = 32)
+    val dma = new DmaPort
 
     /** Invalidate all channel read caches (e.g. during host transfers or reset). */
     val cacheInvalidate = Input(Bool())
@@ -151,15 +167,15 @@ class NesMemory(config: SdramEngine.Config) extends Module {
     t.source := source.U
     t
   }
-  val offers = Wire(Vec(6, new Offer))
-  val priority = Seq(Source.Host, Source.Ch0, Source.Ch1, Source.Ch2, Source.SaveState, Source.Streamer)
+  val offers = Wire(Vec(NumSources, new Offer))
+  val priority = Seq(Source.Host, Source.Ch0, Source.Ch1, Source.Ch2, Source.SaveState, Source.Streamer, Source.Dma)
   val chosen = PriorityMux(priority.map(s => (offers(s).valid, s.U(SourceBits.W))) :+ (true.B, 0.U(SourceBits.W)))
   engine.io.request.valid := offers.map(_.valid).reduce(_ || _)
   engine.io.request.bits := offers(chosen).txn
   def accepted(source: Int): Bool = engine.io.request.ready && engine.io.request.valid && chosen === source.U
 
-  val writeData = Wire(Vec(6, UInt(32.W)))
-  val writeMask = Wire(Vec(6, UInt(4.W)))
+  val writeData = Wire(Vec(NumSources, UInt(32.W)))
+  val writeMask = Wire(Vec(NumSources, UInt(4.W)))
   writeData := DontCare
   writeMask := DontCare
   engine.io.writeData := writeData(engine.io.writeSource)
@@ -228,12 +244,14 @@ class NesMemory(config: SdramEngine.Config) extends Module {
   def anyReadData(source: Int): UInt = Mux(bramReadFor(source), bramReadDataFor(source), read.bits.data)
 
   // Global write snoop for cache coherence across all channels: whenever any
-  // SDRAM write is accepted by the engine (or cacheInvalidate is high), invalidate
-  // any channel's 32-bit last-word cache matching that word address.
-  val snoopInvalidateAll = RegInit(true.B)
+  // SDRAM write is accepted by the engine (or cacheInvalidate/DMA is active),
+  // invalidate matching/all channel 32-bit last-word caches.
+  val dmaActive = Wire(Bool())
+  val snoopInvalidateAllReg = RegInit(true.B)
   when (first) {
-    snoopInvalidateAll := io.cacheInvalidate
+    snoopInvalidateAllReg := io.cacheInvalidate
   }
+  val snoopInvalidateAll = snoopInvalidateAllReg || dmaActive
   val snoopWriteValid = engine.io.request.ready && engine.io.request.valid && engine.io.request.bits.write
   val snoopWriteWord = wordAddrFromTxn(engine.io.request.bits)
 
@@ -523,6 +541,111 @@ class NesMemory(config: SdramEngine.Config) extends Module {
         respHi := read.bits.data
         active := false.B
         doneFlag := true.B
+      }
+    }
+  }
+
+  //////////////////////////////////
+  // Bulk SDRAM DMA copy/clear engine (clk4x, 64-word LUT-RAM buffer, <= 8-word bursts)
+  //////////////////////////////////
+  // Transfers 256-byte chunks in <= 8-word SDRAM bursts (never crossing a 1 KiB row
+  // boundary, and short enough that higher-priority Host QSPI reads during verify_file
+  // never exceed their dummy-cycle budget). Achieves ~74 MiB/s copy and ~150 MiB/s clear,
+  // loading 2 MiB ROMs (e.g. Action 52) in ~28 ms — well inside the 100 ms SETUP_TIMEOUT.
+  locally {
+    object DmaState extends ChiselEnum {
+      val idle, readBurst, writeBurst = Value
+    }
+
+    val dmaState = RegInit(DmaState.idle)
+    val doneFlag = RegInit(false.B)
+    val isClear = Reg(Bool())
+    val srcAddr = Reg(UInt(25.W))
+    val dstAddr = Reg(UInt(25.W))
+    val remWords = Reg(UInt(23.W))
+    val chunkWords = Reg(UInt(7.W))
+    val bufIdx = Reg(UInt(7.W))
+    val burstWords = Reg(UInt(4.W))
+    val inFlight = RegInit(false.B)
+
+    // Single async read port + single write site -> Vivado RAM64M distributed RAM (~24 LUTs).
+    val buf = Mem(DmaBufWords, UInt(32.W))
+
+    dmaActive := dmaState =/= DmaState.idle
+
+    val done1x = withClockAndReset(io.clk1x, io.reset1x) { RegNext(doneFlag, false.B) }
+    when (first && done1x) {
+      doneFlag := false.B
+    }
+    io.dma.done := done1x
+
+    when (first && io.dma.enable && dmaState === DmaState.idle && !doneFlag && !done1x) {
+      when (io.dma.wordCount === 0.U) {
+        doneFlag := true.B
+      } .otherwise {
+        isClear := io.dma.clear
+        srcAddr := Cat(io.dma.srcAddr(24, 2), 0.U(2.W))
+        dstAddr := Cat(io.dma.dstAddr(24, 2), 0.U(2.W))
+        remWords := io.dma.wordCount
+        chunkWords := io.dma.wordCount.min(DmaBufWords.U)
+        bufIdx := 0.U
+        inFlight := false.B
+        dmaState := Mux(io.dma.clear, DmaState.writeBurst, DmaState.readBurst)
+      }
+    }
+
+    val isReading = dmaState === DmaState.readBurst
+    val isWriting = dmaState === DmaState.writeBurst
+    val curAddr = Mux(isReading, srcAddr, dstAddr)
+    val avail = chunkWords - bufIdx
+    val rowSpace = 256.U(9.W) - curAddr(9, 2)
+    val burstLen = avail.min(DmaMaxBurstWords.U(7.W)).min(rowSpace)
+
+    val o = offers(Source.Dma)
+    o.valid := (isReading || isWriting) && !inFlight
+    o.txn := txnFor(curAddr, (burstLen - 1.U)(3, 0), isWriting, Source.Dma)
+
+    writeData(Source.Dma) := Mux(isClear, 0.U(32.W), buf.read((bufIdx + engine.io.writeIndex)(5, 0)))
+    writeMask(Source.Dma) := "b1111".U
+
+    when (accepted(Source.Dma)) {
+      inFlight := true.B
+      burstWords := burstLen(3, 0)
+    }
+
+    when (isReading && readFor(Source.Dma)) {
+      buf.write((bufIdx + read.bits.index)(5, 0), read.bits.data)
+      when (read.bits.last) {
+        inFlight := false.B
+        srcAddr := srcAddr + Cat(burstWords, 0.U(2.W))
+        val nextBufIdx = bufIdx + burstWords
+        when (nextBufIdx === chunkWords) {
+          bufIdx := 0.U
+          dmaState := DmaState.writeBurst
+        } .otherwise {
+          bufIdx := nextBufIdx
+        }
+      }
+    }
+
+    when (isWriting && inFlight && engine.io.writeTake &&
+      engine.io.writeSource === Source.Dma.U && engine.io.writeIndex === (burstWords - 1.U)(3, 0)) {
+      inFlight := false.B
+      dstAddr := dstAddr + Cat(burstWords, 0.U(2.W))
+      val nextBufIdx = bufIdx + burstWords
+      when (nextBufIdx === chunkWords) {
+        val nextRem = remWords - chunkWords
+        remWords := nextRem
+        when (nextRem === 0.U) {
+          dmaState := DmaState.idle
+          doneFlag := true.B
+        } .otherwise {
+          chunkWords := nextRem.min(DmaBufWords.U)
+          bufIdx := 0.U
+          dmaState := Mux(isClear, DmaState.writeBurst, DmaState.readBurst)
+        }
+      } .otherwise {
+        bufIdx := nextBufIdx
       }
     }
   }

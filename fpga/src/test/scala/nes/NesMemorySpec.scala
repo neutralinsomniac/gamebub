@@ -41,6 +41,13 @@ class NesMemorySpec extends AnyFreeSpec {
       val stRdata = Output(UInt(32.W))
       val stDone = Output(Bool())
 
+      val dmaEn = Input(Bool())
+      val dmaClear = Input(Bool())
+      val dmaSrc = Input(UInt(25.W))
+      val dmaDst = Input(UInt(25.W))
+      val dmaWords = Input(UInt(23.W))
+      val dmaDone = Output(Bool())
+
       val ch0Addr = Input(UInt(25.W))
       val ch0Rd = Input(Bool())
       val ch0Wr = Input(Bool())
@@ -106,6 +113,13 @@ class NesMemorySpec extends AnyFreeSpec {
     mem.io.streamer.writeStrobe := "b1111".U
     io.stRdata := mem.io.streamer.dataRead
     io.stDone := mem.io.streamer.done
+
+    mem.io.dma.enable := io.dmaEn
+    mem.io.dma.clear := io.dmaClear
+    mem.io.dma.srcAddr := io.dmaSrc
+    mem.io.dma.dstAddr := io.dmaDst
+    mem.io.dma.wordCount := io.dmaWords
+    io.dmaDone := mem.io.dma.done
 
     mem.io.ch0.addr := io.ch0Addr
     mem.io.ch0.rd := io.ch0Rd
@@ -530,6 +544,126 @@ class NesMemorySpec extends AnyFreeSpec {
           s"got=${gotFds.take(16).map(x => f"$x%02x").mkString(" ")} " +
           s"expected=${fdsBytes.take(16).map(x => f"$x%02x").mkString(" ")}",
       )
+
+      // 10. Bulk clk4x DMA clear & copy (Action 52 2 MiB ROM path):
+      // (a) DMA clear across multiple 1 KiB rows (0x3C0000..0x3C07FF = 2 KiB = 512 words)
+      val clearWords = 512
+      for (w <- 0 until clearWords) {
+        hostWrite(0x3C0000 + w * 4, 0xCAFE0000L | w)
+      }
+      val clearStart4x = clk4xCycle
+      dut.io.dmaEn.poke(true.B)
+      dut.io.dmaClear.poke(true.B)
+      dut.io.dmaSrc.poke(0.U)
+      dut.io.dmaDst.poke(0x3C0000.U)
+      dut.io.dmaWords.poke(clearWords.U)
+      var dmaTicks = 0
+      while ({ step1x(); dmaTicks += 1; !dut.io.dmaDone.peek().litToBoolean && dmaTicks < 5000 }) {}
+      assert(dut.io.dmaDone.peek().litToBoolean, "DMA clear timed out")
+      val clearCycles4x = clk4xCycle - clearStart4x
+      dut.io.dmaEn.poke(false.B)
+      step1x()
+      for (w <- 0 until clearWords) {
+        val got = hostRead(0x3C0000 + w * 4)
+        assert(got == 0L, f"DMA clear failed at word $w: got 0x$got%08x")
+      }
+      val clear256kMs = (clearCycles4x.toDouble / (clearWords * 4)) * (256 * 1024) / Clock4xHz * 1000.0
+      info(f"DMA clear: $clearCycles4x clk4x cycles for ${clearWords * 4} B -> projected 256 KiB = $clear256kMs%.2f ms")
+      assert(clear256kMs < 5.0, f"DMA 256 KiB CARTRAM clear too slow: projected $clear256kMs%.2f ms")
+
+      // (b) DMA copy from +16 staging offset across multiple 1 KiB rows & chunks
+      //     (0x400010 -> 0x000000, 645 words = 2580 bytes, non-multiple of 64 words)
+      //     with concurrent Host verify_file reads to verify both correctness and
+      //     that Host read latency stays well inside the 16 MHz QSPI dummy budget.
+      val copyWords = 645
+      val copySrc = 0x400010
+      val copyDst = 0x000000
+      for (w <- 0 until copyWords) {
+        val pat = ((0x13579BDFL ^ (w.toLong * 0x01010101L)) & 0xFFFFFFFFL)
+        hostWrite(copySrc + w * 4, pat)
+        hostWrite(copyDst + w * 4, 0L)
+      }
+      // Measure uncontended copy speed first (Action 52 = 2 MiB must be well under 100 ms)
+      val copyStart4x = clk4xCycle
+      dut.io.dmaEn.poke(true.B)
+      dut.io.dmaClear.poke(false.B)
+      dut.io.dmaSrc.poke(copySrc.U)
+      dut.io.dmaDst.poke(copyDst.U)
+      dut.io.dmaWords.poke(copyWords.U)
+      dmaTicks = 0
+      while ({ step1x(); dmaTicks += 1; !dut.io.dmaDone.peek().litToBoolean && dmaTicks < 10000 }) {}
+      assert(dut.io.dmaDone.peek().litToBoolean, "DMA copy timed out")
+      val copyCycles4x = clk4xCycle - copyStart4x
+      dut.io.dmaEn.poke(false.B)
+      step1x()
+      for (w <- 0 until copyWords) {
+        val expected = ((0x13579BDFL ^ (w.toLong * 0x01010101L)) & 0xFFFFFFFFL)
+        val got = hostRead(copyDst + w * 4)
+        assert(got == expected, f"DMA copy mismatch at word $w: got 0x$got%08x, expected 0x$expected%08x")
+      }
+      val copy2MiBMs = (copyCycles4x.toDouble / (copyWords * 4)) * (2 * 1024 * 1024) / Clock4xHz * 1000.0
+      info(f"DMA copy: $copyCycles4x clk4x cycles for ${copyWords * 4} B -> projected 2 MiB (Action 52) = $copy2MiBMs%.2f ms")
+      assert(copy2MiBMs < 40.0, f"DMA 2 MiB copy too slow for 100 ms SETUP_TIMEOUT: projected $copy2MiBMs%.2f ms")
+
+      // (c) DMA copy under concurrent Host verify_file reads (every ~12 clk1x cycles)
+      //     -> copy to CHR region 0x200000 and assert worst-case Host read latency < 55 clk4x cycles (~640 ns)
+      val chrDst = 0x200000
+      for (w <- 0 until 260) {
+        hostWrite(chrDst + w * 4, 0L)
+      }
+      dut.io.dmaEn.poke(true.B)
+      dut.io.dmaClear.poke(false.B)
+      dut.io.dmaSrc.poke(copySrc.U)
+      dut.io.dmaDst.poke(chrDst.U)
+      dut.io.dmaWords.poke(260.U)
+      var hostBusy = false
+      var hostReqStart4x = 0L
+      var maxHostLat4x = 0L
+      var hostPollIdx = 0
+      dmaTicks = 0
+      while ({
+        if (!hostBusy && (dmaTicks % 12 == 0)) {
+          val hAddr = copySrc + (hostPollIdx % 260) * 4
+          dut.io.hostEn.poke(true.B)
+          dut.io.hostWr.poke(false.B)
+          dut.io.hostAddr.poke(hAddr.U)
+          hostBusy = true
+          hostReqStart4x = clk4xCycle
+        }
+        step1x()
+        if (hostBusy && dut.io.hostDone.peek().litToBoolean) {
+          val lat = clk4xCycle - hostReqStart4x
+          if (lat > maxHostLat4x) maxHostLat4x = lat
+          val expected = ((0x13579BDFL ^ ((hostPollIdx % 260).toLong * 0x01010101L)) & 0xFFFFFFFFL)
+          val got = dut.io.hostRdata.peek().litValue.toLong
+          assert(got == expected, f"Host verify read corrupted during DMA at idx $hostPollIdx: got 0x$got%08x, expected 0x$expected%08x")
+          dut.io.hostEn.poke(false.B)
+          hostBusy = false
+          hostPollIdx += 1
+        }
+        dmaTicks += 1
+        !dut.io.dmaDone.peek().litToBoolean && dmaTicks < 10000
+      }) {}
+      assert(dut.io.dmaDone.peek().litToBoolean, "DMA copy under Host contention timed out")
+      dut.io.dmaEn.poke(false.B)
+      // Drain any in-flight Host verify read before starting read-back checks
+      while (hostBusy) {
+        step1x()
+        if (dut.io.hostDone.peek().litToBoolean) {
+          val lat = clk4xCycle - hostReqStart4x
+          if (lat > maxHostLat4x) maxHostLat4x = lat
+          dut.io.hostEn.poke(false.B)
+          hostBusy = false
+        }
+      }
+      step1x()
+      info(f"DMA copy under Host verify contention: max Host read latency = $maxHostLat4x clk4x cycles (${maxHostLat4x / Clock4xHz * 1e9}%.0f ns)")
+      assert(maxHostLat4x < 55, s"Host read latency during DMA too high for 16 MHz QSPI dummy budget: $maxHostLat4x clk4x cycles")
+      for (w <- 0 until 260) {
+        val expected = ((0x13579BDFL ^ (w.toLong * 0x01010101L)) & 0xFFFFFFFFL)
+        val got = hostRead(chrDst + w * 4)
+        assert(got == expected, f"DMA CHR copy under contention mismatch at word $w: got 0x$got%08x, expected 0x$expected%08x")
+      }
       assert(model.errors.isEmpty, model.errors.mkString("\n"))
     }
   }
