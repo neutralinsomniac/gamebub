@@ -3,7 +3,7 @@ package net.gamebub.core.snes
 import chisel3._
 import chisel3.util._
 import HandheldSnes.CommandState
-import lib.audio.AudioFilterChain
+import lib.audio.{AudioFilterChain, Saturate}
 import lib.mem.cache.{LineBuffer, LineReadCache}
 import lib.mem.{MemoryArbiter, MemoryInterface, MemoryMap, PipelineInterfaceBridge, PipelineMemoryArbiter, PipelineMemoryBurstCdc, PipelineMemoryInterface, PipelineMemoryLowPriorityMux, RegisterMap}
 import lib.mem.sdram.BurstSdramController
@@ -1927,8 +1927,12 @@ class HandheldSnes extends Module with Core {
     outputRateHz = 48000,
   ))
   audioFilter.io.in := audioIn
-  io.audio.left := audioFilter.io.out(0)
-  io.audio.right := audioFilter.io.out(1)
+  // The S-DSP leaves generous digital headroom for 8-voice + echo mixing, so
+  // commercial SNES games sit well below the other cores' output level. Apply
+  // a +6 dB (2x) saturating post-filter boost (+5 dB net after the filter
+  // chain's 0.89 DC gain) and register it before the DAC CDC.
+  io.audio.left := RegNext(Saturate(audioFilter.io.out(0) << 1, 16), 0.S)
+  io.audio.right := RegNext(Saturate(audioFilter.io.out(1) << 1, 16), 0.S)
 
   captureIndexWire := 0.U
   captureInterface.dataRead := 0.U

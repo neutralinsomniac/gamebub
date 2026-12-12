@@ -161,7 +161,7 @@ Pause-menu CRT settings live in register `0x0028`: **Scanlines** (default 75%), 
 
 #### Audio
 
-The DSP outputs 16-bit stereo audio every 671.16 APU clock cycles (~32 kHz). The framework's `lib.audio.AudioFilterChain` resamples it to the DAC's 48 kHz rate (CIC decimation from the system clock, 20 kHz FIR low-pass, cubic interpolation, and DC blocker), eliminating 32 kHz aliasing images. Running the APU on its own free-running `BUFGCE` keeps sample timing steady during S-CPU stalls, so no rate-servo FIFO is needed.
+The DSP outputs 16-bit stereo audio every 671.16 APU clock cycles (~32 kHz). The framework's `lib.audio.AudioFilterChain` resamples it to the DAC's 48 kHz rate (CIC decimation from the system clock, 20 kHz FIR low-pass, cubic interpolation, and DC blocker), eliminating 32 kHz aliasing images. A saturating 2x (+6 dB; +5 dB net after the filter chain's 0.89 gain) post-filter boost brings the S-DSP's conservative digital headroom in line with the other cores. Running the APU on its own free-running `BUFGCE` keeps sample timing steady during S-CPU stalls, so no rate-servo FIFO is needed.
 
 Setting `HandheldSnes.DebugAudio = true` synthesizes audio debug tools (4 extra BRAMs; config bits 3-6, registers `0x0020`/`0x0024`, capture buffer at host window `0x1xxxxx`): a 1 kHz test tone, capture playback, and raw DSP sample or inter-sample cycle-count capture. There is no firmware UI for these registers; drive them from a debug build and decode serial `CAP` dumps with `fpga/scripts/snes_audio_capture.py`.
 
