@@ -30,7 +30,7 @@ class RomHeaderAnalyzerSpec extends AnyFreeSpec {
   def makeImage(
     size: Int, header: Int = 0x7FC0, title: String = "TEST", mapper: Int = 0x20, rtype: Int = 0x02,
     ram: Int = 0x03, region: Int = 0x01, company: Int = 0x01, checksumValid: Boolean = true,
-    copier: Boolean = false, opcode: Int = 0x78,
+    copier: Boolean = false, opcode: Int = 0x78, resetVector: Int = 0x8000,
   ): Image = {
     val offset = if (copier) 512 else 0
     val image = new Image(size + offset)
@@ -46,10 +46,10 @@ class RomHeaderAnalyzerSpec extends AnyFreeSpec {
     image.bytes(h + Checksum + 1) = 0x12
     image.bytes(h + Complement) = if (checksumValid) 0xCB else 0x00
     image.bytes(h + Complement + 1) = if (checksumValid) 0xED else 0x00
-    image.bytes(h + ResetVector) = 0x00
-    image.bytes(h + ResetVector + 1) = 0x80
+    image.bytes(h + ResetVector) = resetVector & 0xFF
+    image.bytes(h + ResetVector + 1) = (resetVector >> 8) & 0xFF
     // The first opcode: at (header & ~0x7FFF) | (vector & 0x7FFF).
-    image.bytes(offset + ((header & ~0x7FFF) | 0x0000)) = opcode
+    image.bytes(offset + ((header & ~0x7FFF) | (resetVector & 0x7FFF))) = opcode
     image
   }
 
@@ -160,6 +160,28 @@ class RomHeaderAnalyzerSpec extends AnyFreeSpec {
     // A file too small for the HiROM candidate.
     check(dut, random, makeImage(32 * K),
       Expected(0x00, 5, 3, pal = false, headerFound = true, 0, copierHeader = false, unsupported = false), "32 KiB")
+    // Regression: reset vector with non-zero low 15 bits (EarthBound / EBBR).
+    // Candidate 0's 0x7FFC holds 0x9C9C (invalid LoROM header, valid >=0x8000 vector)
+    // and byte 0x000000 is 0x9C (STZ, +8). Reading stale window(19) caused candidate 0
+    // to fetch 0x000000 (+8 -> score 12) and candidate 1 to fetch 0x009C9C (0 -> score 12),
+    // tying and misdetecting HiROM as LoROM with 0 RAM.
+    val ebbr = makeImage(
+      4 * 1024 * K, header = 0xFFC0, title = "EARTH BOUND          ",
+      mapper = 0x31, rtype = 0x02, ram = 0x03, region = 0x01, company = 0x33,
+      opcode = 0x18, resetVector = 0x8141,
+    )
+    ebbr.bytes(0x000000) = 0x9C // STZ at 0x000000
+    ebbr.bytes(0x007FFC) = 0x9C // stray data at LoROM reset vector
+    ebbr.bytes(0x007FFD) = 0x9C
+    ebbr.bytes(0x001C9C) = 0x1A // neutral opcode at LoROM's real vector target
+    ebbr.bytes(0x009C9C) = 0x30 // neutral opcode at stale HiROM target
+    check(dut, random, ebbr,
+      Expected(0x01, 12, 3, pal = false, headerFound = true, 1, copierHeader = false, unsupported = false), "hirom non-zero reset vector")
+    // LoROM whose reset vector is not 0x8000, with BRK (0x00, -8) at 0x0000.
+    val loNonZero = makeImage(256 * K, header = 0x7FC0, opcode = 0x78, resetVector = 0x8123)
+    loNonZero.bytes(0x000000) = 0x00
+    check(dut, random, loNonZero,
+      Expected(0x00, 8, 3, pal = false, headerFound = true, 0, copierHeader = false, unsupported = false), "lorom non-zero reset vector")
   }
 
   "the coprocessors" in withDut { (dut, random) =>

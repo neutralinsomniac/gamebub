@@ -365,8 +365,14 @@ class RomHeaderAnalyzer extends Module {
     }
     is (State.readWindow) {
       when (readDone) {
-        // The first opcode executed at the reset vector.
-        val opAddress = (candAddress & ~0x7FFF.U(25.W)) | (resetVector & 0x7FFF.U)
+        // The first opcode executed at the reset vector. Word 19 (bytes
+        // 0x3C..0x3F of the header) is arriving on `io.mem.dataRead` in this
+        // cycle and is not latched into `window` until the next clock edge, so
+        // read the reset vector directly from the arriving word rather than
+        // from `window` (which still holds the previous candidate's word).
+        require((Pre + ResetVector) / 4 == WindowWords - 1 && (Pre + ResetVector) % 4 == 0)
+        val arrivingResetVector = io.mem.dataRead(15, 0)
+        val opAddress = (candAddress & ~0x7FFF.U(25.W)) | (arrivingResetVector & 0x7FFF.U)
         val fileAddress = base + opAddress
         opcodeByte := fileAddress(1, 0)
         startRead(Cat(fileAddress(24, 2), 0.U(2.W)), 1, State.readOpcode)
