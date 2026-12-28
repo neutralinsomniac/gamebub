@@ -28,6 +28,14 @@ pub const REG_CTRL_DOCK: u32 = 0xF100_100C;
 pub const REG_CTRL_FOCUS: u32 = 0xF100_1010;
 pub const REG_CTRL_VIBRATE: u32 = 0xF100_1014;
 pub const REG_CTRL_VIDEO_FILTER: u32 = 0xF100_1018;
+/// Final white-point correction, applied to the composited output (UI
+/// overlay included) just before the panel bit-depth conversion:
+/// 0 = None, 1 = D75, 2 = Custom 1, 3 = Custom 2. Distinct from the per-core
+/// `ColorCorrection` stage, which only tints game pixels.
+///
+/// Resets on FPGA reconfiguration, so it must be re-applied after every
+/// bitstream load -- see `bitstream::program_fpga`.
+pub const REG_CTRL_COLOR_FIX: u32 = 0xF100_1020;
 
 pub const REG_CTRL_CMD_HOST: u32 = 0xF100_1100;
 pub const REG_CTRL_CMD_CORE: u32 = 0xF100_1104;

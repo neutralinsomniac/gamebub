@@ -59,6 +59,9 @@ pub fn program_fpga(path: &Path) {
         .unwrap();
     device.apply_dock_state().unwrap();
     device.fpga.enable_interrupt(fpga::Irq::Button).unwrap();
+    // Framework registers reset on reconfiguration, so global display
+    // settings have to be re-applied for every bitstream.
+    device.set_extra_color_fix(crate::kvs::keys::EXTRA_COLOR_FIX.get().unwrap());
     ui::send(ui::Message::InputState(device.get_input_state().unwrap()));
     led::LedController::set_behavior(led::LedBehavior::OFF);
 
