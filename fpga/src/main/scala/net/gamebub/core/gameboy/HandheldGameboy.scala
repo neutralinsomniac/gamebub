@@ -18,7 +18,7 @@ import lib.video.ColorCorrection
 import lib.video.ColorRGB
 import net.gamebub.framework.interface._
 import net.gamebub.framework.Core
-import xilinx.MMCM
+import xilinx.{BUFG, MMCM, ODDRWrapper}
 
 object HandheldGameboy {
   class Config extends Bundle {
@@ -75,6 +75,11 @@ class HandheldGameboy extends Module with Core {
           MMCM.ClockOut(28),  // SDRAM (4x)
           MMCM.ClockOut(displayDivider),  // Display
           MMCM.ClockOut(5),   // Host SPI
+          // Forwarded SDRAM pin clock: +225 deg (18.63 ns at 33.56 MHz; exact
+          // 140 * 45/28 MMCM phase step). Puts the SDRAM sampling edge in the
+          // middle of the output valid window and centers read data around
+          // controller falling-edge capture (see core_gameboy.xdc).
+          MMCM.ClockOut(28, phase = 225.0),
       )
   ))
   mmcm.io.clockIn := io.clocks.clockIn50M
@@ -82,6 +87,7 @@ class HandheldGameboy extends Module with Core {
   io.clocks.clockOutSystem := mmcm.io.clockOuts(0)
   val clockSdram = mmcm.io.clockOuts(1)
   val clockSdramHz = io.clocks.clockSystemHz * 4
+  val clockSdramPin = BUFG(mmcm.io.clockOuts(4))
   io.clocks.clockOutDisplay := mmcm.io.clockOuts(2)
   io.clocks.clockOutSpi := mmcm.io.clockOuts(3)
   io.clocks.locked := mmcm.io.locked
@@ -563,6 +569,14 @@ class HandheldGameboy extends Module with Core {
   io.sram.dataDir := sramController.io.signals.dataDir
   sramController.io.mem <> sramArbiter.io.target
 
+  // Forwarded SDRAM pin clock via ODDR (see core_gameboy.xdc).
+  val sdramClockOut = withClockAndReset(clockSdramPin, false.B) {
+    Module(new ODDRWrapper(initial = false))
+  }
+  sdramClockOut.io.D1 := true.B
+  sdramClockOut.io.D2 := false.B
+  io.sdram.clock := sdramClockOut.io.Q.asClock
+
   // SDRAM controller
   withClock(clockSdram) {
     val config = BurstSdramController.Config(
@@ -571,6 +585,7 @@ class HandheldGameboy extends Module with Core {
       timeRsc = (2 * 1_000_000_000) / clockSdramHz, /* 2 clocks */
       timeWr = (2 * 1_000_000_000) / clockSdramHz, /* 2 clocks */
       enableBurst = false,
+      readCaptureFalling = true,
     )
     val controller = Module(new BurstSdramController(config))
     val cdc = Module(new PipelineMemoryBurstCdc(
@@ -583,7 +598,6 @@ class HandheldGameboy extends Module with Core {
     cdc.io.initiator <> sdramArbiter.io.target
     cdc.io.target <> controller.io.mem
     
-    io.sdram.clock := clockSdram
     io.sdram.cke := controller.io.signals.cke
 
     io.sdram.cs := controller.io.signals.cs
